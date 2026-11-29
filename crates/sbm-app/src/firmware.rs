@@ -521,7 +521,7 @@ fn read_u64(name: &CStr16) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
-fn sbm_vendor() -> VariableVendor {
+pub(crate) fn sbm_vendor() -> VariableVendor {
     VariableVendor(guid!("d8f4a21c-7b6e-4c91-9e32-8a5c1f0e3b40"))
 }
 

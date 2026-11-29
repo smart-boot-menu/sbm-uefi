@@ -113,7 +113,7 @@ pub struct Measured {
     pub summary: String,
 }
 
-pub fn run(workspace: &Path, guest: &Guest, esp: &Path) -> Result<Measured, String> {
+pub fn run(workspace: &Path, build: &Path, guest: &Guest, esp: &Path) -> Result<Measured, String> {
     let attempts = [
         Attempt {
             label: "primary",
@@ -130,7 +130,7 @@ pub fn run(workspace: &Path, guest: &Guest, esp: &Path) -> Result<Measured, Stri
     ];
     let mut errors = Vec::new();
     for attempt in attempts {
-        match run_attempt(workspace, guest, esp, &attempt) {
+        match run_attempt(workspace, build, guest, esp, &attempt) {
             Ok(measured) => return Ok(measured),
             Err(err) => errors.push(format!("{}: {err}", attempt.label)),
         }
@@ -226,12 +226,12 @@ impl Drop for Running {
 
 fn run_attempt(
     workspace: &Path,
+    build: &Path,
     guest: &Guest,
     esp: &Path,
     attempt: &Attempt,
 ) -> Result<Measured, String> {
-    let build = workspace.join("build");
-    fs::create_dir_all(&build).map_err(|err| err.to_string())?;
+    fs::create_dir_all(build).map_err(|err| err.to_string())?;
     let serial_path = build.join(format!("serial-{}.txt", guest.name));
     let debug_path = build.join(format!("debugcon-{}.txt", guest.name));
     let err_path = build.join(format!("qemu-{}.err", guest.name));
@@ -397,27 +397,26 @@ fn run_attempt(
             "persistence files missing (handoff {handoff_ok}, attempt {attempt_ok})\n{log}"
         ));
     }
+    let screenshots = if crate::artifact_override(workspace).is_some() {
+        build.join("screenshots")
+    } else {
+        workspace.join("screenshots")
+    };
     convert_png(
-        workspace,
         &dark_ppm,
-        &format!("screenshots/{}-menu-dark.png", guest.name),
+        &screenshots.join(format!("{}-menu-dark.png", guest.name)),
     )?;
     convert_png(
-        workspace,
         &light_ppm,
-        &format!("screenshots/{}-menu-light.png", guest.name),
+        &screenshots.join(format!("{}-menu-light.png", guest.name)),
     )?;
     let summary = format!(
         "arch={}\nattempt={}\nefi_bytes={}\nfirst_frame_us={}\ndiscovery_us={}\nmenu_ready_us={}\nverify_us={}\nbackbuffer={}\nfixture_started={}\nchainload_returned={}\nhandoff={}\nattempt_file={}\nchainload_ok={}\n",
         guest.name,
         attempt.label,
-        fs::metadata(
-            workspace
-                .join("artifacts")
-                .join(format!("sbm-{}.efi", guest.name))
-        )
-        .map(|meta| meta.len())
-        .unwrap_or(0),
+        fs::metadata(crate::artifact_dir(workspace).join(format!("sbm-{}.efi", guest.name)))
+            .map(|meta| meta.len())
+            .unwrap_or(0),
         metric(log, "first_frame").ok_or_else(|| format!("missing first_frame\n{log}"))?,
         metric(log, "discovery_done").ok_or_else(|| format!("missing discovery_done\n{log}"))?,
         metric(log, "menu_ready").ok_or_else(|| format!("missing menu_ready\n{log}"))?,
@@ -620,8 +619,7 @@ fn read_prompt(mut stream: &UnixStream) -> Result<String, String> {
     ))
 }
 
-fn convert_png(workspace: &Path, ppm: &Path, relative: &str) -> Result<(), String> {
-    let dest = workspace.join(relative);
+fn convert_png(ppm: &Path, dest: &Path) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -632,7 +630,7 @@ fn convert_png(workspace: &Path, ppm: &Path, relative: &str) -> Result<(), Strin
             "png",
             &display(ppm),
             "--out",
-            &display(&dest),
+            &display(dest),
         ])
         .status()
         .map_err(|err| format!("sips: {err}"))?;

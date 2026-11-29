@@ -18,4 +18,10 @@ sbm-gfx = { path = "../sbm-gfx", features = ["experimental-layouts"] }
 sbm-menu = { path = "../sbm-menu" }
 sbm-protocol = { workspace = true }
 sbm-types = { workspace = true }
+sbm-verify = { workspace = true }
+serde = { workspace = true }
 uefi = { workspace = true }
+
+[build-dependencies]
+sbm-types = { workspace = true }
+sbm-verify = { workspace = true }

@@ -83,7 +83,7 @@ fn main() {
             for _ in 0..11 {
                 let mut renderer = TextRenderer::new(mode, h, UiScale::default());
                 let t0 = Instant::now();
-                paint_menu_with(&mut fb, &cards, &state, false, &mut renderer);
+                paint_menu_with(&mut fb, &cards, &state, false, false, &mut renderer);
                 let dt = t0.elapsed().as_secs_f64() * 1e6;
                 black_box(fb.px[0]);
                 samples.push(dt);
@@ -114,13 +114,13 @@ fn main() {
         for _ in 0..11 {
             let mut r_bm = TextRenderer::new(FontMode::Bitmap8x8, h, UiScale::default());
             let t0 = Instant::now();
-            paint_splash_with(&mut fb, true, false, &mut r_bm);
+            paint_splash_with(&mut fb, true, false, false, &mut r_bm);
             bm.push(t0.elapsed().as_secs_f64() * 1e6);
             black_box(fb.px[0]);
 
             let mut r_vec = TextRenderer::new(FontMode::AtkinsonNextMono, h, UiScale::default());
             let t1 = Instant::now();
-            paint_splash_with(&mut fb, true, false, &mut r_vec);
+            paint_splash_with(&mut fb, true, false, false, &mut r_vec);
             vec.push(t1.elapsed().as_secs_f64() * 1e6);
             black_box(fb.px[0]);
         }
@@ -140,7 +140,7 @@ fn main() {
         for i in 0..50 {
             let mut st = state.clone();
             st.selected = i % cards.len();
-            paint_menu_with(&mut fb, &cards, &st, false, &mut uncached);
+            paint_menu_with(&mut fb, &cards, &st, false, false, &mut uncached);
             black_box(fb.px[0]);
         }
         let uncached_per_frame = (t0.elapsed().as_secs_f64() * 1e6) / 50.0;
@@ -151,7 +151,7 @@ fn main() {
         for i in 0..50 {
             let mut st = state.clone();
             st.selected = i % cards.len();
-            paint_menu_with(&mut fb, &cards, &st, false, &mut cached);
+            paint_menu_with(&mut fb, &cards, &st, false, false, &mut cached);
             black_box(fb.px[0]);
         }
         let cached_per_frame = (t1.elapsed().as_secs_f64() * 1e6) / 50.0;

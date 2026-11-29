@@ -84,16 +84,16 @@ impl Screen {
     /// Present `fb` using cached-RAM dirty-band diffing + `GOP.Blt` so
     /// bare-metal UEFI displays update at 60+ FPS instead of stalling on
     /// millions of uncached per-pixel MMIO writes.
-    pub fn present(&mut self, fb: &Framebuffer) {
+    pub fn present(&mut self, fb: &Framebuffer) -> bool {
         let width = self.width as usize;
         let height = self.height as usize;
         let pixels = width.saturating_mul(height);
         if fb.px.len() < pixels || width == 0 || height == 0 {
-            return;
+            return false;
         }
         let fb_w = fb.width as usize;
         if fb_w < width {
-            return;
+            return false;
         }
 
         if !self.has_prev || self.prev_px.len() != pixels {
@@ -106,12 +106,12 @@ impl Screen {
                     self.prev_px[y * width..(y + 1) * width].copy_from_slice(src);
                 }
             }
-            self.has_prev = true;
-            self.blit_rect(fb, 0, 0, width, height);
-            return;
+            self.has_prev = self.blit_rect(fb, 0, 0, width, height);
+            return self.has_prev;
         }
 
         // Scan rows in cached RAM and flush contiguous dirty horizontal bands.
+        let mut presented = true;
         let mut band_active = false;
         let mut band_y0 = 0usize;
         let mut band_y1 = 0usize;
@@ -123,7 +123,8 @@ impl Screen {
             let prev_row = &mut self.prev_px[y * width..(y + 1) * width];
             if src_row == prev_row {
                 if band_active {
-                    self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
+                    presented &=
+                        self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
                     band_active = false;
                 }
                 continue;
@@ -150,23 +151,28 @@ impl Screen {
                 band_x0 = band_x0.min(row_x0);
                 band_x1 = band_x1.max(row_x1);
                 if band_y1 - band_y0 >= 128 {
-                    self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
+                    presented &=
+                        self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
                     band_active = false;
                 }
             }
         }
 
         if band_active {
-            self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
+            presented &= self.blit_rect(fb, band_x0, band_y0, band_x1 - band_x0, band_y1 - band_y0);
         }
+        if !presented {
+            self.has_prev = false;
+        }
+        presented
     }
 
     /// Blit an exact rectangle `(x, y, w, h)` from `fb` to the display,
     /// preferring firmware-accelerated `GOP.Blt(BufferToVideo)` with a
     /// row-wise bulk MMIO fallback.
-    fn blit_rect(&mut self, fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize) {
+    fn blit_rect(&mut self, fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize) -> bool {
         if w == 0 || h == 0 {
-            return;
+            return true;
         }
         let fb_w = fb.width as usize;
         let count = w.saturating_mul(h);
@@ -192,16 +198,16 @@ impl Screen {
             })
             .is_ok()
         {
-            return;
+            return true;
         }
 
         if self.format == PixelFormat::BltOnly {
-            return;
+            return false;
         }
-        self.blit_rect_mmio(fb, x, y, w, h);
+        self.blit_rect_mmio(fb, x, y, w, h)
     }
 
-    fn blit_rect_mmio(&mut self, fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize) {
+    fn blit_rect_mmio(&mut self, fb: &Framebuffer, x: usize, y: usize, w: usize, h: usize) -> bool {
         let format = self.format;
         let mask = self.mask;
         let stride = self.stride;
@@ -213,7 +219,7 @@ impl Screen {
             .saturating_add(x + w)
             .saturating_mul(4);
         if frame.as_mut_ptr().is_null() || frame.size() < required_bytes {
-            return;
+            return false;
         }
         let base_ptr = frame.as_mut_ptr();
         let aligned = (base_ptr as usize).is_multiple_of(align_of::<u32>());
@@ -226,7 +232,7 @@ impl Screen {
                     copy_nonoverlapping(src.as_ptr().cast::<u8>(), base_ptr.add(dst_offset), w * 4);
                 }
             }
-            return;
+            return true;
         }
         for row in y..y + h {
             for col in x..x + w {
@@ -236,6 +242,7 @@ impl Screen {
                 write_pixel(&mut frame, index, packed, aligned);
             }
         }
+        true
     }
 }
 

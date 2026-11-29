@@ -10,11 +10,12 @@ pub fn paint_sim_screen(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     screen: &SimScreen,
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     fb.fill(theme.bg);
     let pad = (fb.width / 24).clamp(18, 56);
     let head_h = renderer.line_metrics(TextRole::Heading).line_height;
@@ -176,7 +177,7 @@ pub const HELP: &[&str] = &[
     "  F4 next layout   Shift+F4 previous     1-4 jump (Classic/A/B/C)",
     "  V / F9 or storage toggle: Compact (OS cards) / Detailed (LBA map)",
     "  F5 reset computer                      F6 discovery mode",
-    "  F7 font mode     Shift+F7 previous     F8 high-contrast theme",
+    "  T light/dark     G color tint          F8 high-contrast theme",
     "  + / - adjust UI scale (75%-200%)       0 reset scale to 100%",
     "  F12 screenshot (PNG)                   Cmd+Q / close  quit",
 ];
@@ -185,10 +186,11 @@ pub fn paint_help(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     let line_h = renderer.line_metrics(TextRole::Technical).line_height;
     let step = line_h.saturating_add(4);
     let pad = (line_h).clamp(14, 28);

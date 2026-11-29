@@ -218,6 +218,7 @@ pub fn paint_current(
         state,
         lines,
         false,
+        false,
         &mut renderer,
     );
 }
@@ -229,17 +230,20 @@ pub fn paint_current_with(
     state: &MenuState,
     lines: &[String],
     high_contrast: bool,
+    tinted: bool,
     renderer: &mut TextRenderer<'_>,
 ) {
     match state.screen {
-        Screen::Error => paint_error_with(fb, state.dark, high_contrast, &state.message, renderer),
+        Screen::Error => {
+            paint_error_with(fb, state.dark, high_contrast, tinted, &state.message, renderer);
+        }
         Screen::Diagnostics => {
             let borrowed = lines.iter().map(String::as_str).collect::<Vec<_>>();
-            paint_diagnostics_with(fb, state.dark, high_contrast, &borrowed, renderer);
+            paint_diagnostics_with(fb, state.dark, high_contrast, tinted, &borrowed, renderer);
         }
         Screen::Menu => {
             let cards = cards(entries, visible_index);
-            paint_menu_with(fb, &cards, state, high_contrast, renderer);
+            paint_menu_with(fb, &cards, state, high_contrast, tinted, renderer);
         }
     }
 }

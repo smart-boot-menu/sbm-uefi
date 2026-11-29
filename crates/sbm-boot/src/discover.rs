@@ -771,7 +771,15 @@ fn push_file(
 
 fn skipped(path: &str, extra: &[String]) -> bool {
     let upper = normalize_upper(path);
-    if extra.iter().any(|item| normalize_upper(item) == upper) {
+    if extra.iter().any(|item| {
+        let normalized = normalize_upper(item);
+        normalized == upper
+            || item.ends_with('\\')
+                && upper
+                    .strip_prefix(&normalized)
+                    .is_some_and(|rest| rest.starts_with('\\'))
+            || item.ends_with('*') && upper.starts_with(normalized.trim_end_matches('*'))
+    }) {
         return true;
     }
     let name = upper.rsplit('\\').next().unwrap_or("");
@@ -908,6 +916,21 @@ mod tests {
     const X64_UKI: &str = r"\EFI\sbm\recovery\slot-a\sbm-core-x86_64.efi";
     const AA64_UKI: &str = r"\EFI\sbm\recovery\slot-a\sbm-core-aarch64.efi";
 
+    #[test]
+    fn component_paths_are_hidden_only_under_the_requested_prefixes() {
+        let skip = [
+            String::from(r"\EFI\SBM\COMPONENTS\"),
+            String::from(r"\EFI\SBM\SBM-*"),
+        ];
+        assert!(skipped(
+            "/efi/sbm/components/aarch64/uefi-boot.trial.efi",
+            &skip
+        ));
+        assert!(skipped(r"\EFI\sbm\sbm-new.efi", &skip));
+        assert!(!skipped(r"\EFI\sbm\components-backup\tool.efi", &skip));
+        assert!(!skipped(r"\EFI\sbm\recovery\slot-a\tool.efi", &skip));
+    }
+
     fn guid() -> &'static str {
         "01234567-89ab-cdef-0123-456789abcdef"
     }
@@ -1036,7 +1059,11 @@ mod tests {
         .unwrap();
 
         let found = discover_volume(&vol, CpuArch::X86_64, &[]);
-        assert_eq!(found.len(), 1, "fallback BOOTX64.EFI should be pruned: {found:?}");
+        assert_eq!(
+            found.len(),
+            1,
+            "fallback BOOTX64.EFI should be pruned: {found:?}"
+        );
         assert_eq!(found[0].target.display_name, "Arch Linux");
         assert_eq!(found[0].target.os_family, OsFamily::Linux);
     }

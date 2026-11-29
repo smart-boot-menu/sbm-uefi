@@ -23,11 +23,12 @@ ab_glyph_rasterizer = { version = "0.1", default-features = false, features = ["
 libm = "0.2"
 qrcode = { version = "0.15", default-features = false }
 rapid-qoi = { version = "0.6", default-features = false, features = ["alloc"] }
-sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9", default-features = false }
-sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9", default-features = false }
+sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934", default-features = false }
+sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934", default-features = false }
+sbm-verify = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 ttf-parser = { version = "0.25", default-features = false, features = ["opentype-layout", "no-std-float"] }
 uefi = { version = "0.41.0", default-features = false, features = ["alloc", "global_allocator", "panic_handler"] }
 
@@ -66,4 +67,6 @@ strip = true
 # starting recovery. sha2 alone is built for speed; see MEASUREMENTS.md for
 # the measured throughput and the EFI size cost.
 [profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.ed25519-dalek]
 opt-level = 3

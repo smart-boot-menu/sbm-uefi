@@ -30,6 +30,7 @@ pub use pe::{
     MACHINE_AA64, MACHINE_IA32, MACHINE_X64, machine_matches, pe_machine, pe_section_span,
     section_text,
 };
+pub use persist::read_durable_bounded;
 pub use policy::{
     AcceptedRequest, CodecError, Confirmation, RequestProblem, ResolveInput, Resolved,
     allowlisted_preset, atomic_write, begin_attempt, build_handoff, check_boot_request,

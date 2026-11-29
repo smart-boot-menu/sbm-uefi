@@ -1,14 +1,13 @@
 //! Bridges real UEFI firmware/storage discovery and `\EFI\SBM\bundle.json`
 //! UI configuration into `sbm_gfx::hardware::SystemSpec` and pluggable UI
-//! presets (Hardware Dashboard Compact/Detailed, Schematic, Storage, Classic,
-//! or custom EFI UI chainload).
+//! presets (Hardware Dashboard Compact/Detailed, Schematic, Storage, Classic).
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sbm_boot::{Volume, normalize, selectable};
+use sbm_boot::{Volume, selectable};
 use sbm_gfx::LogoImage;
 use sbm_gfx::hardware::{
     BootTargetView, CpuSpec, DiskRegion, DisplaySpec, FirmwareSpec, LayoutMode, MemorySpec,
@@ -19,6 +18,7 @@ use sbm_menu::flow::Picker;
 use sbm_menu::{MenuEntry, arch_name};
 use sbm_types::{BootTargetKind, CpuArch, OsFamily, SecureBootState};
 
+use crate::components::Components;
 use crate::firmware;
 use crate::volume::Disk;
 
@@ -28,7 +28,9 @@ pub struct UiConfig {
     pub layout: LayoutMode,
     pub detail: StorageDetail,
     pub dark: bool,
-    pub custom_ui_efi: Option<String>,
+    pub high_contrast: bool,
+    /// Opt-in colored surfaces and accent. Off keeps the menu black and white.
+    pub tinted: bool,
     /// Check cloud/remote directive before booting fallback target (default `true`).
     pub cloud_check: bool,
     /// Timeout in seconds for cloud check before booting fallback target (default `10`).
@@ -43,7 +45,8 @@ impl Default for UiConfig {
             layout: LayoutMode::Bento,
             detail: StorageDetail::Compact,
             dark: true,
-            custom_ui_efi: None,
+            high_contrast: false,
+            tinted: false,
             cloud_check: true,
             cloud_timeout_seconds: 10,
             local_timeout_seconds: 5,
@@ -51,21 +54,12 @@ impl Default for UiConfig {
     }
 }
 
-/// Read `\EFI\SBM\bundle.json` from the boot ESP when present.
-pub fn load_ui_config(disks: &[Disk]) -> UiConfig {
+/// Read signed bundle defaults and the shared user appearance preferences.
+pub fn load_ui_config(components: Option<&Components<'_>>) -> UiConfig {
     let mut cfg = UiConfig::default();
-    let Some(boot_disk) = disks.iter().find(|d| d.boot) else {
-        return cfg;
-    };
-    let bytes = match boot_disk.volume.read(r"\EFI\SBM\bundle.json") {
-        Ok(b) => b,
-        Err(_) => return cfg,
-    };
-    let Ok(text) = core::str::from_utf8(&bytes) else {
-        return cfg;
-    };
+    let bundle = components.and_then(Components::bundle);
 
-    if let Some(ui) = json_string_field(text, "ui") {
+    if let Some(ui) = bundle.as_ref().and_then(|bundle| bundle.ui.as_deref()) {
         match ui.trim().to_ascii_lowercase().as_str() {
             "classic" => {
                 cfg.layout = LayoutMode::Classic;
@@ -91,33 +85,28 @@ pub fn load_ui_config(disks: &[Disk]) -> UiConfig {
         }
     }
 
-    if let Some(theme) = json_string_field(text, "default_theme") {
-        if theme.eq_ignore_ascii_case("light") {
-            cfg.dark = false;
-        } else if theme.eq_ignore_ascii_case("dark") {
-            cfg.dark = true;
-        }
-    }
+    let appearance = components
+        .and_then(Components::appearance)
+        .or_else(|| bundle.as_ref().map(|bundle| bundle.appearance()))
+        .unwrap_or_default();
+    cfg.dark = appearance.dark;
+    cfg.high_contrast = appearance.high_contrast;
+    cfg.tinted = appearance.tinted;
 
-    if let Some(custom) = json_string_field(text, "custom_ui_efi") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            cfg.custom_ui_efi = Some(normalize(trimmed));
+    if let Some(bundle) = bundle {
+        if let Some(mode) = bundle.boot_mode {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "local" | "bypass" | "bypass-cloud" | "offline" => cfg.cloud_check = false,
+                "cloud" | "remote" => cfg.cloud_check = true,
+                _ => {}
+            }
         }
-    }
-
-    if let Some(mode) = json_string_field(text, "boot_mode") {
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "local" | "bypass" | "bypass-cloud" | "offline" => cfg.cloud_check = false,
-            "cloud" | "remote" => cfg.cloud_check = true,
-            _ => {}
+        if let Some(sec) = bundle.cloud_timeout_seconds {
+            cfg.cloud_timeout_seconds = sec.min(120);
         }
-    }
-    if let Some(sec) = json_u16_field(text, "cloud_timeout_seconds") {
-        cfg.cloud_timeout_seconds = sec.min(120);
-    }
-    if let Some(sec) = json_u16_field(text, "local_timeout_seconds") {
-        cfg.local_timeout_seconds = sec.min(120);
+        if let Some(sec) = bundle.local_timeout_seconds {
+            cfg.local_timeout_seconds = sec.min(120);
+        }
     }
 
     cfg
@@ -145,8 +134,7 @@ pub fn build_uefi_system_spec(
         gpus.push(inferred);
     }
     let primary_gpu = gpus.first().map(String::as_str);
-    let (cpu_logo, gpu_logo) =
-        load_cached_qoi_logos(disks, cpu_model.as_deref(), primary_gpu);
+    let (cpu_logo, gpu_logo) = load_cached_qoi_logos(disks, cpu_model.as_deref(), primary_gpu);
 
     let gpu_probe = if gpus.is_empty() {
         ProbeState::Unavailable
@@ -364,60 +352,37 @@ fn load_cached_qoi_logos(
     cpu_model: Option<&str>,
     gpu_label: Option<&str>,
 ) -> (Option<LogoImage>, Option<LogoImage>) {
-    let Some(boot_disk) = disks.iter().find(|d| d.boot) else {
+    let Some(components) = disks
+        .iter()
+        .find(|disk| disk.boot)
+        .and_then(|disk| Components::new(&disk.volume))
+    else {
         return (None, None);
     };
-    let vol = &boot_disk.volume;
 
-    // Explicit per-host overrides (`cpu.qoi` / `gpu.qoi`) win when present.
-    let explicit_cpu = read_qoi(vol, r"\EFI\SBM\cache\logos\cpu.qoi")
-        .or_else(|| read_qoi(vol, r"\EFI\SBM\logos\cpu.qoi"));
-    let explicit_gpu = read_qoi(vol, r"\EFI\SBM\cache\logos\gpu.qoi")
-        .or_else(|| read_qoi(vol, r"\EFI\SBM\logos\gpu.qoi"));
-    if explicit_cpu.is_some() && explicit_gpu.is_some() {
-        return (explicit_cpu, explicit_gpu);
-    }
-
+    let read_logo = |asset: &str| {
+        components
+            .logo(asset)
+            .and_then(|bytes| LogoImage::from_qoi(&bytes))
+    };
+    let explicit_cpu = read_logo("cpu");
+    let explicit_gpu = read_logo("gpu");
     let cpu_lower = normalize_hw_label(cpu_model.unwrap_or(""));
     let gpu_lower = normalize_hw_label(gpu_label.unwrap_or(""));
 
-    let mut best_cpu: Option<(u32, String)> = None;
-    let mut best_gpu: Option<(u32, String)> = None;
-
-    for dir in [r"\EFI\SBM\cache\logos", r"\EFI\SBM\logos"] {
-        let Ok(entries) = vol.list(dir) else {
-            continue;
-        };
-        for entry in entries {
-            if entry.is_dir {
-                continue;
-            }
-            let lower = entry.name.to_ascii_lowercase();
-            let Some(stem) = lower.strip_suffix(".qoi") else {
-                continue;
-            };
-            if stem == "cpu" || stem == "gpu" {
-                continue;
-            }
-            let path = format!("{dir}\\{}", entry.name);
-            if explicit_cpu.is_none()
-                && let Some(score) = match_cpu_logo_score(stem, &cpu_lower)
-                && best_cpu.as_ref().is_none_or(|(s, _)| score > *s)
-            {
-                best_cpu = Some((score, path.clone()));
-            }
-            if explicit_gpu.is_none()
-                && let Some(score) = match_gpu_logo_score(stem, &gpu_lower)
-                && best_gpu.as_ref().is_none_or(|(s, _)| score > *s)
-            {
-                best_gpu = Some((score, path));
-            }
-        }
-    }
-
-    let cpu_logo = explicit_cpu.or_else(|| best_cpu.and_then(|(_, path)| read_qoi(vol, &path)));
-    let gpu_logo = explicit_gpu.or_else(|| best_gpu.and_then(|(_, path)| read_qoi(vol, &path)));
-    (cpu_logo, gpu_logo)
+    let best = |score: &dyn Fn(&str) -> Option<u32>| {
+        let mut candidates: Vec<_> = components
+            .logo_names()
+            .filter(|name| !matches!(*name, "cpu" | "gpu"))
+            .filter_map(|name| score(name).map(|value| (value, name)))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        candidates.into_iter().find_map(|(_, name)| read_logo(name))
+    };
+    (
+        explicit_cpu.or_else(|| best(&|name| match_cpu_logo_score(name, &cpu_lower))),
+        explicit_gpu.or_else(|| best(&|name| match_gpu_logo_score(name, &gpu_lower))),
+    )
 }
 
 /// Normalize hardware brand strings so trademark markers like `Intel(R) Core(TM) i5-10300H`
@@ -577,51 +542,4 @@ fn match_gpu_logo_score(stem: &str, gpu_lower: &str) -> Option<u32> {
     }
 
     Some(score)
-}
-
-fn read_qoi(vol: &dyn Volume, path: &str) -> Option<LogoImage> {
-    let bytes = vol.read_prefix(path, 256 * 1024).ok()?;
-    LogoImage::from_qoi(&bytes)
-}
-
-/// Lightweight zero-dependency string field extractor for small flat JSON files
-/// such as `\EFI\SBM\bundle.json`.
-fn json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)?;
-    let rest = &json[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let after = after.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = after.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-fn json_u16_field(json: &str, key: &str) -> Option<u16> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)?;
-    let rest = &json[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse().ok()
 }

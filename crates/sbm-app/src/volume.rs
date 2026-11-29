@@ -217,7 +217,11 @@ impl Volume for UefiVolume {
     }
 
     fn write(&self, path: &str, data: &[u8]) -> Result<(), VolError> {
-        self.with_root(|root| write_file(root, path, data))
+        let path = normalize(path);
+        self.with_root(|root| {
+            write_file(root, &path, data)?;
+            flush_parent(root, &path)
+        })
     }
 
     /// FAT rename in place through `EFI_FILE_PROTOCOL.SetInfo`, then flush.
@@ -256,28 +260,39 @@ impl Volume for UefiVolume {
             )
             .map_err(|_| VolError::Io)?;
             file.set_info(renamed).map_err(|_| VolError::Io)?;
-            file.flush().map_err(|_| VolError::Io)
+            file.flush().map_err(|_| VolError::Io)?;
+            drop(file);
+            flush_parent(root, &to)
         })
     }
 
     fn remove(&self, path: &str) -> Result<(), VolError> {
+        let path = normalize(path);
         self.with_root(|root| {
-            let name = cstr(&normalize(path))?;
-            let handle = root
-                .open(&name, FileMode::ReadWrite, FileAttribute::empty())
-                .map_err(|err| {
-                    if err.status() == Status::NOT_FOUND {
-                        VolError::NotFound
-                    } else {
-                        VolError::Io
-                    }
-                })?;
-            match handle.into_type().map_err(|_| VolError::Io)? {
-                FileType::Regular(file) => file.delete().map_err(|_| VolError::Io),
-                FileType::Dir(_) => Err(VolError::Io),
+            open_regular(root, &path, FileMode::ReadWrite)?
+                .delete()
+                .map_err(|_| VolError::Io)?;
+            flush_parent(root, &path)?;
+            match root.open(&cstr(&path)?, FileMode::Read, FileAttribute::empty()) {
+                Err(err) if err.status() == Status::NOT_FOUND => Ok(()),
+                _ => Err(VolError::Io),
             }
         })
     }
+}
+
+fn flush_parent(root: &mut Directory, path: &str) -> Result<(), VolError> {
+    let (parent, _) = path.rsplit_once('\\').ok_or(VolError::Io)?;
+    if parent.is_empty() {
+        return root.flush().map_err(|_| VolError::Io);
+    }
+    let handle = root
+        .open(&cstr(parent)?, FileMode::ReadWrite, FileAttribute::empty())
+        .map_err(|_| VolError::Io)?;
+    let FileType::Dir(mut directory) = handle.into_type().map_err(|_| VolError::Io)? else {
+        return Err(VolError::Io);
+    };
+    directory.flush().map_err(|_| VolError::Io)
 }
 
 pub fn host_image() -> HostImage {
@@ -455,12 +470,10 @@ fn write_file(root: &mut Directory, path: &str, data: &[u8]) -> Result<(), VolEr
     let path = normalize(path);
     ensure_parents(root, &path)?;
     let name = cstr(&path)?;
-    if let Ok(handle) = root.open(&name, FileMode::ReadWrite, FileAttribute::empty()) {
-        if let Ok(FileType::Regular(file)) = handle.into_type() {
-            let _ = file.delete();
-        } else {
-            return Err(VolError::Io);
-        }
+    match open_regular(root, &path, FileMode::ReadWrite) {
+        Ok(file) => file.delete().map_err(|_| VolError::Io)?,
+        Err(VolError::NotFound) => {}
+        Err(err) => return Err(err),
     }
     let handle = root
         .open(&name, FileMode::CreateReadWrite, FileAttribute::empty())

@@ -6,7 +6,7 @@ mod sim;
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::esp::assemble;
@@ -75,7 +75,7 @@ fn run() -> Result<(), String> {
         Some("core") => sim::core(&workspace(), args.collect())?,
         Some("help" | "-h" | "--help") => {
             println!(
-                "cargo xtask [build|qemu|all] [native|aarch64|x86_64|all]\n\n{}",
+                "cargo xtask [build|qemu|all] [native|aarch64|x86_64|all]\n\nSet SBM_UEFI_ARTIFACTS_DIR to isolate generated EFI binaries and smoke-test files.\n\n{}",
                 sim::HELP
             );
         }
@@ -120,7 +120,7 @@ fn build_guests(guests: &[&Guest]) -> Result<(), String> {
             return Err(format!("{} is missing the SBAT section", menu.display()));
         }
         set_nx_compat(&mut menu_bytes)?;
-        let artifacts = root.join("artifacts");
+        let artifacts = artifact_dir(&root);
         fs::create_dir_all(&artifacts).map_err(|err| err.to_string())?;
         let menu_out = artifacts.join(format!("sbm-{}.efi", guest.name));
         let fixture_out = artifacts.join(format!("sbm-fixture-{}.efi", guest.name));
@@ -143,27 +143,33 @@ fn qemu_one(guest: &Guest, rebuild: bool) -> Result<(), String> {
     if rebuild {
         build_guests(&[guest])?;
     }
-    let menu = fs::read(
-        root.join("artifacts")
-            .join(format!("sbm-{}.efi", guest.name)),
-    )
-    .map_err(|err| err.to_string())?;
-    let fixture = fs::read(
-        root.join("artifacts")
-            .join(format!("sbm-fixture-{}.efi", guest.name)),
-    )
-    .map_err(|err| err.to_string())?;
+    let artifacts = artifact_dir(&root);
+    let menu = fs::read(artifacts.join(format!("sbm-{}.efi", guest.name)))
+        .map_err(|err| err.to_string())?;
+    let fixture = fs::read(artifacts.join(format!("sbm-fixture-{}.efi", guest.name)))
+        .map_err(|err| err.to_string())?;
+    let build = artifact_override(&root).unwrap_or_else(|| root.join("build"));
     let esp = assemble(
-        &root.join("build"),
+        &build,
         guest.name,
         guest.tag,
         guest.bls_arch,
         &menu,
         &fixture,
     )?;
-    let measured = qemu::run(&root, guest, &esp.dir)?;
+    let measured = qemu::run(&root, &build, guest, &esp.dir)?;
     println!("{}", measured.summary);
     Ok(())
+}
+
+fn artifact_dir(root: &Path) -> PathBuf {
+    artifact_override(root).unwrap_or_else(|| root.join("artifacts"))
+}
+
+fn artifact_override(root: &Path) -> Option<PathBuf> {
+    env::var_os("SBM_UEFI_ARTIFACTS_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| root.join(path))
 }
 
 fn workspace() -> PathBuf {

@@ -84,6 +84,7 @@ pub struct Session {
     pub logos: ResolvedHardwareLogos,
     pub font_mode: FontMode,
     pub high_contrast: bool,
+    pub tinted: bool,
     pub scale: UiScale,
     renderer: RefCell<TextRenderer<'static>>,
     pub elapsed_ms: u32,
@@ -135,6 +136,7 @@ impl Session {
             logos,
             font_mode,
             high_contrast: false,
+            tinted: false,
             scale,
             renderer: RefCell::new(TextRenderer::new(font_mode, 800, scale)),
             elapsed_ms: 0,
@@ -189,6 +191,7 @@ impl Session {
             scroll_x: self.scroll_x,
             scroll_y: self.scroll_y,
             high_contrast: self.high_contrast,
+            tinted: self.tinted,
             detail: self.detail,
             show_hints: self.show_hints,
             cloud_checking: false,
@@ -456,6 +459,10 @@ impl Session {
     }
 
     pub fn key(&mut self, key: Key, width: u32, height: u32) -> Effect {
+        if matches!(key, Key::Char('g' | 'G')) {
+            self.tinted = !self.tinted;
+            return Effect::Redraw;
+        }
         if let Some(screen) = self.sim.clone() {
             return self.sim_key(screen, key);
         }
@@ -472,6 +479,11 @@ impl Session {
             if matches!(key, Key::Char('?')) {
                 self.state.countdown_ms = None;
                 self.toggle_hints();
+                return Effect::Redraw;
+            }
+            if matches!(key, Key::Char('g' | 'G')) {
+                self.state.countdown_ms = None;
+                self.tinted = !self.tinted;
                 return Effect::Redraw;
             }
             if matches!(key, Key::Char('[')) {
@@ -535,6 +547,16 @@ impl Session {
                     ExperimentalHit::ToggleHints if pointer.clicked => {
                         self.state.countdown_ms = None;
                         self.toggle_hints();
+                        return Effect::Redraw;
+                    }
+                    ExperimentalHit::ToggleTheme if pointer.clicked => {
+                        self.state.countdown_ms = None;
+                        self.state.dark = !self.state.dark;
+                        return Effect::Redraw;
+                    }
+                    ExperimentalHit::ToggleTint if pointer.clicked => {
+                        self.state.countdown_ms = None;
+                        self.tinted = !self.tinted;
                         return Effect::Redraw;
                     }
                     ExperimentalHit::ScrollXDelta(delta) if pointer.clicked => {
@@ -716,6 +738,10 @@ impl Session {
                 self.state.dark = !self.state.dark;
                 Effect::Redraw
             }
+            (_, Key::Char('g' | 'G')) => {
+                self.tinted = !self.tinted;
+                Effect::Redraw
+            }
             _ => Effect::None,
         }
     }
@@ -877,6 +903,7 @@ impl Session {
                 fb,
                 self.state.dark,
                 self.high_contrast,
+                self.tinted,
                 screen,
                 &mut renderer,
             ),
@@ -903,22 +930,41 @@ impl Session {
                     &self.state,
                     &lines,
                     self.high_contrast,
+                    self.tinted,
                     &mut renderer,
                 );
                 if self.help {
-                    overlay::paint_help(fb, self.state.dark, self.high_contrast, &mut renderer);
+                    overlay::paint_help(
+                        fb,
+                        self.state.dark,
+                        self.high_contrast,
+                        self.tinted,
+                        &mut renderer,
+                    );
                 }
                 return;
             }
         }
         if self.help {
-            overlay::paint_help(fb, self.state.dark, self.high_contrast, &mut renderer);
+            overlay::paint_help(
+                fb,
+                self.state.dark,
+                self.high_contrast,
+                self.tinted,
+                &mut renderer,
+            );
         }
     }
 
     pub fn render_splash(&self, fb: &mut Framebuffer) {
         let mut renderer = self.renderer.borrow_mut();
-        paint_splash_with(fb, self.state.dark, self.high_contrast, &mut renderer);
+        paint_splash_with(
+            fb,
+            self.state.dark,
+            self.high_contrast,
+            self.tinted,
+            &mut renderer,
+        );
     }
 
     pub fn screen_name(&self) -> &'static str {

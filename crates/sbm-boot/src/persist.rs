@@ -44,6 +44,26 @@ pub fn read_durable<T>(
     }
 }
 
+/// Recover only complete records within the caller's byte limit.
+pub fn read_durable_bounded<T>(
+    vol: &dyn Volume,
+    path: &str,
+    max_bytes: usize,
+    decode: impl Fn(&[u8]) -> Result<T, CodecError>,
+) -> Option<Result<T, CodecError>> {
+    let path = normalize(path);
+    let read = |path| vol.read_prefix(path, max_bytes.saturating_add(1));
+    let result = match read(&path) {
+        Err(VolError::NotFound) => read(&alloc::format!("{path}.tmp")),
+        result => result,
+    };
+    match result {
+        Ok(bytes) if bytes.len() <= max_bytes => Some(decode(&bytes)),
+        Err(VolError::NotFound) => None,
+        _ => Some(Err(CodecError)),
+    }
+}
+
 pub fn encode_policy(policy: &BootPolicy) -> Result<Vec<u8>, CodecError> {
     serde_json::to_vec(policy).map_err(|_| CodecError)
 }
@@ -111,5 +131,39 @@ fn schema(version: &str) -> Result<(), CodecError> {
         Ok(())
     } else {
         Err(CodecError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::MemoryVolume;
+
+    #[test]
+    fn bounded_durable_read_recovers_only_when_final_record_is_missing() {
+        let vol = MemoryVolume::new("esp", false, "boot");
+        let inspect = |bytes: &[u8]| {
+            if bytes == b"valid" {
+                Ok(())
+            } else {
+                Err(CodecError)
+            }
+        };
+        let path = r"\EFI\sbm\state\appearance.json";
+        let tmp = alloc::format!("{path}.tmp");
+        assert_eq!(read_durable_bounded(&vol, path, 5, inspect), None);
+        vol.write(&tmp, b"valid").unwrap();
+        assert_eq!(read_durable_bounded(&vol, path, 5, inspect), Some(Ok(())));
+        vol.write(path, b"valid and oversized").unwrap();
+        assert_eq!(
+            read_durable_bounded(&vol, path, 5, inspect),
+            Some(Err(CodecError))
+        );
+        vol.remove(path).unwrap();
+        vol.write(&tmp, b"valid and oversized").unwrap();
+        assert_eq!(
+            read_durable_bounded(&vol, path, 5, inspect),
+            Some(Err(CodecError))
+        );
     }
 }

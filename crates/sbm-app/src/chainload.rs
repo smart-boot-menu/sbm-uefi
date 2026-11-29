@@ -1,7 +1,5 @@
-//! `LoadImage`/`StartImage` by exact device path (Spec 03 §9).
-//!
-//! There is no buffer or pathless retry: a failed device-path load,
-//! including `EFI_SECURITY_VIOLATION`, is final and reported to the picker.
+//! Start images with an exact device path, using an already verified source
+//! buffer for signed UI components.
 
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::{Handle, Status, boot};
@@ -19,20 +17,44 @@ pub fn chainload(
     options: Option<&str>,
     on_loaded: &mut dyn FnMut(),
 ) -> LaunchResult {
+    chainload_exact(device_path, file, None, options, on_loaded)
+}
+
+/// Start the exact bytes checked by the component verifier.
+pub fn chainload_verified_buffer(
+    device_path: &[u8],
+    file: &str,
+    payload: &[u8],
+    options: &str,
+) -> LaunchResult {
+    chainload_exact(device_path, file, Some(payload), Some(options), &mut || {})
+}
+
+fn chainload_exact(
+    device_path: &[u8],
+    file: &str,
+    payload: Option<&[u8]>,
+    options: Option<&str>,
+    on_loaded: &mut dyn FnMut(),
+) -> LaunchResult {
     let Ok(path) = uefi::CString16::try_from(file) else {
         return load_failed(Status::INVALID_PARAMETER);
     };
     let Some(full) = volume::file_device_path(device_path, &path) else {
         return load_failed(Status::INVALID_PARAMETER);
     };
-    let handle = match load_exact(&full) {
+    let handle = match load_exact(&full, payload) {
         Ok(handle) => handle,
         Err(status) => {
             firmware::mark(&alloc::format!("chainload device-path {status:?}"));
             return load_failed(status);
         }
     };
-    firmware::mark("chainload method=device-path");
+    firmware::mark(if payload.is_some() {
+        "chainload method=verified-buffer"
+    } else {
+        "chainload method=device-path"
+    });
     // Recovery passes `None`: the UKI keeps its signed embedded `.cmdline`.
     let bytes = match options.map(ucs2_bytes) {
         None => None,
@@ -74,7 +96,7 @@ pub fn chainload(
 /// handle together with `EFI_SECURITY_VIOLATION`; the UEFI specification
 /// requires the caller to unload it, which `uefi::boot::load_image` cannot
 /// do because it discards the handle on error.
-fn load_exact(path: &[u8]) -> Result<Handle, Status> {
+fn load_exact(path: &[u8], payload: Option<&[u8]>) -> Result<Handle, Status> {
     let Some(st) = uefi::table::system_table_raw() else {
         return Err(Status::NOT_READY);
     };
@@ -85,16 +107,19 @@ fn load_exact(path: &[u8]) -> Result<Handle, Status> {
         return Err(Status::NOT_READY);
     }
     let mut raw = core::ptr::null_mut();
+    let (source, size) = payload.map_or((core::ptr::null(), 0), |bytes| {
+        (bytes.as_ptr().cast(), bytes.len())
+    });
     // SAFETY: `path` is a finalized device path that lives across the call;
-    // no source buffer is passed, so firmware reads the file itself.
+    // when passed, `payload` is an immutable, initialized source buffer.
     let status = unsafe {
         ((*bs).load_image)(
             // FALSE: EFI_BOOT_POLICY exact match, no boot-option expansion.
             false.into(),
             boot::image_handle().as_ptr(),
             path.as_ptr().cast(),
-            core::ptr::null(),
-            0,
+            source,
+            size,
             &mut raw,
         )
     };

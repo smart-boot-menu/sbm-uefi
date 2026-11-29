@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod chainload;
+mod components;
 mod dashboard;
 mod firmware;
 mod present;
@@ -21,22 +22,24 @@ use sbm_gfx::hardware::{
     draw_hardware_cursor, paint_experimental_base,
 };
 use sbm_gfx::{
-    Focus, FontMode, Framebuffer, Input, LoadingPhase, MenuState, Outcome, Screen, TextRenderer,
-    UiScale, layout_menu, paint_splash_with, step,
+    Focus, FontMode, Framebuffer, Input, LoadingPhase, MenuState, Outcome, Rgba, Screen,
+    TextRenderer, TextRole, UiScale, layout_menu, paint_splash_with, step,
 };
 use sbm_menu::flow::{HandoffVar, LaunchResult, Picker, Platform};
 use sbm_menu::{
     DiagFacts, Key, NO_RECOVERY_MESSAGE, Pointer, arch_name, menu_input, paint_current_with,
     recovery_position,
 };
-use sbm_types::{CpuArch, PlatformCapabilities, SecureBootState};
+use sbm_protocol::{AppearanceConfig, UefiTrialMeta, UiLaunchRole};
+use sbm_types::{CpuArch, KeyScope, PlatformCapabilities, SecureBootState};
 use uefi::boot;
 use uefi::proto::network::snp::SimpleNetwork;
 use uefi::proto::tcg::v1::Tcg as Tcg1;
 use uefi::proto::tcg::v2::Tcg as Tcg2;
-use uefi::{Status, entry, helpers};
+use uefi::{Status, cstr16, entry, helpers};
 
 use crate::chainload::chainload;
+use crate::components::Components;
 use crate::dashboard::{build_uefi_system_spec, load_ui_config};
 use crate::firmware::{cpu_arch, firmware_unix, mark, poll_key};
 use crate::present::{Mouse, Screen as Gop};
@@ -51,7 +54,7 @@ sbm,1,Smart Boot Menu,sbm,1,https://github.com/smart-boot-menu/sbm-uefi\n";
 #[entry]
 fn main() -> Status {
     let _ = helpers::init();
-    let _ = boot::set_watchdog_timer(0, 0, None);
+    let _ = components::arm_watchdog(0x10002, cstr16!("sbm-uefi"));
     mark(&alloc::format!(
         "sbm {} ({}, {})",
         env!("SBM_VERSION"),
@@ -62,7 +65,7 @@ fn main() -> Status {
     if core::str::from_utf8(&SBAT).is_ok_and(|text| text.contains("sbat,1,")) {
         mark("sbat ok");
     }
-    run();
+    run()
 }
 
 /// Firmware side of [`Platform`]: the decisions live in `sbm_menu::flow`.
@@ -74,6 +77,7 @@ struct UefiPlatform {
     gop: bool,
     /// Probed on first use (at launch), not on the menu's critical path.
     caps: OnceCell<PlatformCapabilities>,
+    boot_trial: Option<UefiTrialMeta>,
 }
 
 impl Platform for UefiPlatform {
@@ -159,6 +163,9 @@ struct Facts {
     secure_boot: SecureBootState,
     display: Option<String>,
     ram_mib: Option<u64>,
+    trial: bool,
+    dev_signed: bool,
+    ui_fallback: Option<&'static str>,
 }
 
 /// Snapshot of visual state that requires a full UI base repaint (excluding
@@ -183,6 +190,8 @@ struct FrameKey {
     show_hints: bool,
     scroll_x: u32,
     scroll_y: u32,
+    high_contrast: bool,
+    tinted: bool,
 }
 
 impl FrameKey {
@@ -219,6 +228,8 @@ impl FrameKey {
             show_hints: opts.show_hints,
             scroll_x: opts.scroll_x,
             scroll_y: opts.scroll_y,
+            high_contrast: opts.high_contrast,
+            tinted: opts.tinted,
         }
     }
 }
@@ -236,12 +247,15 @@ fn copy_cursor_patch(dst: &mut Framebuffer, src: &Framebuffer, pos: (u32, u32)) 
     }
 }
 
-fn run() -> ! {
+fn run() -> Status {
     let clock = firmware::Clock::start();
     mark("uefi_entry");
     mark(&alloc::format!("clock hz={}", clock.hz()));
     let arch = cpu_arch();
     let host = host_image();
+    let host_path = host.path.as_deref().unwrap_or_default();
+    let boot_trial = components::is_boot_trial(host_path);
+    let launch = components::launch_options();
     let mut gop = Gop::open();
     let (width, height) = gop
         .as_ref()
@@ -252,7 +266,7 @@ fn run() -> ! {
     if let Some(screen) = gop.as_mut() {
         firmware::set_graphics_active(true);
         firmware::disable_text_cursor();
-        paint_splash_with(&mut fb, true, false, &mut text);
+        paint_splash_with(&mut fb, true, false, false, &mut text);
         screen.present(&fb);
         mark(&alloc::format!("gop {}", screen.describe()));
         mark(&alloc::format!(
@@ -267,19 +281,44 @@ fn run() -> ! {
 
     let before_pages = conventional_pages();
     let disks = scan_disks(&host);
-    let ui_cfg = load_ui_config(&disks);
-
-    // Optional pluggable custom UI binary (`EFI/SBM/bundle.json` -> `custom_ui_efi`).
-    if let Some(custom_path) = ui_cfg.custom_ui_efi.as_deref()
-        && let Some(boot_disk) = disks.iter().find(|d| d.boot)
-        && boot_disk.volume.exists(custom_path)
-    {
-        mark(&alloc::format!("custom_ui {custom_path}"));
-        let device_path = boot_disk.volume.device_path().to_vec();
-        let _ = chainload(&device_path, custom_path, None, &mut || {});
-        boot_disk.volume.forget_root();
-        let _ = boot::set_watchdog_timer(0, 0, None);
-    }
+    let (ui_cfg, running_ui, trial_boot, ui_fallback) = {
+        let checks = disks
+            .iter()
+            .find(|disk| disk.boot)
+            .and_then(|disk| Components::new(&disk.volume));
+        let running_ui = if let Ok(Some(options)) = &launch {
+            let Some(manifest) = checks
+                .as_ref()
+                .and_then(|checks| checks.delegated_manifest(host_path, options))
+            else {
+                return Status::SECURITY_VIOLATION;
+            };
+            Some((options, manifest.key_scope))
+        } else {
+            None
+        };
+        if running_ui.is_none()
+            && checks
+                .as_ref()
+                .is_some_and(|checks| checks.is_delegated_path(host_path))
+        {
+            return Status::SECURITY_VIOLATION;
+        }
+        let ui_fallback = if !boot_trial && matches!(launch, Ok(None)) {
+            checks.as_ref().and_then(Components::delegate)
+        } else {
+            None
+        };
+        let trial_boot = checks
+            .as_ref()
+            .and_then(|checks| checks.boot_trial(host_path));
+        (
+            load_ui_config(checks.as_ref()),
+            running_ui,
+            trial_boot,
+            ui_fallback,
+        )
+    };
 
     let skip = self_skip(&host, arch);
     let options = firmware::boot_entries()
@@ -293,6 +332,7 @@ fn run() -> ! {
         options,
         gop: gop.is_some(),
         caps: OnceCell::new(),
+        boot_trial: None,
     };
     let mut early = None;
     let mut picker = Picker::start(&mut platform, &mut || {
@@ -319,6 +359,13 @@ fn run() -> ! {
         secure_boot,
         display: gop.as_ref().map(Gop::describe),
         ram_mib,
+        trial: boot_trial
+            || running_ui.is_some_and(|(options, _)| options.role == UiLaunchRole::Trial),
+        dev_signed: running_ui.is_some_and(|(_, scope)| scope == KeyScope::Dev)
+            || trial_boot
+                .as_ref()
+                .is_some_and(|(_, scope)| *scope == KeyScope::Dev),
+        ui_fallback,
     };
     let spec = build_uefi_system_spec(
         &platform.disks,
@@ -334,6 +381,8 @@ fn run() -> ! {
     let mut layout = ui_cfg.layout;
     let mut opts = ExperimentalOptions {
         detail: ui_cfg.detail,
+        high_contrast: ui_cfg.high_contrast,
+        tinted: ui_cfg.tinted,
         ..ExperimentalOptions::default()
     };
     mark(&alloc::format!(
@@ -405,11 +454,31 @@ fn run() -> ! {
         && layout != LayoutMode::Classic
         && state.screen == Screen::Menu
     {
-        draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+        draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast, opts.tinted);
     }
     let mut drawn_cursor = state.cursor;
-    if let Some(screen) = gop.as_mut() {
-        screen.present(&fb);
+    let presented = gop.as_mut().is_some_and(|screen| screen.present(&fb));
+    if let Some((options, _)) = running_ui {
+        let confirmed = presented
+            && platform
+                .disks
+                .iter()
+                .find(|disk| disk.boot)
+                .is_some_and(|disk| components::confirm_ui(&disk.volume, arch, options));
+        if !confirmed {
+            mark("could not confirm signed UI");
+            return Status::DEVICE_ERROR;
+        }
+        mark(&alloc::format!(
+            "signed UI {} confirmed",
+            options.role.as_str()
+        ));
+    }
+    if presented {
+        platform.boot_trial = trial_boot.map(|(meta, _)| meta);
+    }
+    if !boot_trial && presented {
+        let _ = boot::set_watchdog_timer(0, 0, None);
     }
     let menu_ready_us = platform.clock.elapsed_us();
     mark(&alloc::format!("menu_ready us={menu_ready_us}"));
@@ -444,11 +513,13 @@ fn run() -> ! {
             gop.as_mut(),
             &mut text,
             opts.high_contrast,
+            opts.tinted,
         );
     }
 
     let mut last_us = platform.clock.elapsed_us();
     loop {
+        let old_appearance = (state.dark, opts.high_contrast, opts.tinted);
         let now = platform.clock.elapsed_us();
         let dt_ms = u32::try_from(now.saturating_sub(last_us) / 1_000)
             .unwrap_or(1000)
@@ -478,6 +549,10 @@ fn run() -> ! {
                 }
                 '?' | 'h' | 'H' => {
                     opts.show_hints = !opts.show_hints;
+                    consumed_key = true;
+                }
+                'g' | 'G' => {
+                    opts.tinted = !opts.tinted;
                     consumed_key = true;
                 }
                 _ => {}
@@ -519,6 +594,14 @@ fn run() -> ! {
                 }
                 ExperimentalHit::ToggleHints => {
                     opts.show_hints = !opts.show_hints;
+                    force_redraw = true;
+                }
+                ExperimentalHit::ToggleTheme => {
+                    state.dark = !state.dark;
+                    force_redraw = true;
+                }
+                ExperimentalHit::ToggleTint => {
+                    opts.tinted = !opts.tinted;
                     force_redraw = true;
                 }
                 ExperimentalHit::ToggleOverflow(drive) => {
@@ -589,6 +672,17 @@ fn run() -> ! {
             hit_map.cols.max(1)
         };
         let outcome = step(&mut state, input, cards, cols, dt_ms);
+        let appearance = (state.dark, opts.high_contrast, opts.tinted);
+        if old_appearance != appearance
+            && let Some(disk) = platform.disks.iter().find(|disk| disk.boot)
+            && components::save_appearance(
+                &disk.volume,
+                &AppearanceConfig::new(appearance.0, appearance.1, appearance.2),
+            )
+            .is_err()
+        {
+            mark("could not save appearance");
+        }
         match outcome {
             Outcome::Boot => {
                 if let Some(index) = picker.entry_for_card(state.selected) {
@@ -602,6 +696,7 @@ fn run() -> ! {
                         gop.as_mut(),
                         &mut text,
                         opts.high_contrast,
+                        opts.tinted,
                     );
                     force_redraw = true;
                 }
@@ -618,6 +713,7 @@ fn run() -> ! {
                         gop.as_mut(),
                         &mut text,
                         opts.high_contrast,
+                        opts.tinted,
                     );
                     force_redraw = true;
                 }
@@ -661,7 +757,7 @@ fn run() -> ! {
             );
             fb.px.copy_from_slice(&base_fb.px);
             if experimental && let Some((cx, cy)) = state.cursor {
-                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast, opts.tinted);
             }
             drawn_cursor = state.cursor;
             if let Some(screen) = gop.as_mut() {
@@ -675,7 +771,7 @@ fn run() -> ! {
                 copy_cursor_patch(&mut fb, &base_fb, prev);
             }
             if let Some((cx, cy)) = state.cursor {
-                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast, opts.tinted);
             }
             drawn_cursor = state.cursor;
             if let Some(screen) = gop.as_mut() {
@@ -702,7 +798,7 @@ fn paint_frame(
     menu_ready_us: Option<u64>,
     text: &mut TextRenderer<'_>,
 ) -> LayoutHitMap {
-    if layout != LayoutMode::Classic && state.screen == Screen::Menu {
+    let hit_map = if layout != LayoutMode::Classic && state.screen == Screen::Menu {
         paint_experimental_base(fb, layout, spec, state, opts, text)
     } else {
         paint_current_with(
@@ -711,10 +807,36 @@ fn paint_frame(
             &picker.visible,
             state,
             &diag_lines(picker, facts, first_frame_us, discovery_us, menu_ready_us),
-            false,
+            opts.high_contrast,
+            opts.tinted,
             text,
         );
         LayoutHitMap::default()
+    };
+    if state.screen == Screen::Menu {
+        paint_component_badges(fb, text, facts);
+    }
+    hit_map
+}
+
+fn paint_component_badges(fb: &mut Framebuffer, text: &mut TextRenderer<'_>, facts: &Facts) {
+    let ink = Rgba::rgb(33, 29, 17);
+    let background = Rgba::rgb(255, 221, 142);
+    let mut right = fb.width.saturating_sub(8);
+    for label in [
+        facts.trial.then_some("TRIAL"),
+        facts.dev_signed.then_some("DEV-SIGNED"),
+        facts.ui_fallback,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let width = (text.measure_advance(label, TextRole::Caption) as u32).saturating_add(16);
+        if let Some(x) = right.checked_sub(width) {
+            sbm_gfx::fill_rounded_rect(fb, x, 8, width, 24, 6, background);
+            text.draw_top(fb, label, x + 8, 10, TextRole::Caption, ink);
+            right = x.saturating_sub(6);
+        }
     }
 }
 
@@ -740,6 +862,7 @@ fn boot_entry(
     gop: Option<&mut Gop>,
     text: &mut TextRenderer<'_>,
     high_contrast: bool,
+    tinted: bool,
 ) {
     state.countdown_ms = None;
     let (target_name, efi_path, is_recovery) = picker
@@ -761,6 +884,7 @@ fn boot_entry(
         platform.clock,
         state.dark,
         high_contrast,
+        tinted,
         &target_name,
         &efi_path,
     );
@@ -782,12 +906,20 @@ fn boot_entry(
             Ok(plan) => {
                 progress::wait(LoadingPhase::FirmwareLoad, "Calling UEFI LoadImage");
                 let device_path = platform.disks[plan.volume].volume.device_path().to_vec();
+                let _ = boot::set_watchdog_timer(0, 0, None);
                 let result = chainload(
                     &device_path,
                     &plan.path,
                     plan.load_options.as_deref(),
                     &mut || {
                         picker.loaded(platform, &plan);
+                        if is_recovery && let Some(meta) = &platform.boot_trial {
+                            mark(if components::confirm_boot_trial(meta) {
+                                "boot trial confirmed"
+                            } else {
+                                "could not confirm boot trial"
+                            });
+                        }
                         progress::wait(LoadingPhase::Handoff, "Invoking UEFI StartImage");
                     },
                 );
@@ -844,7 +976,15 @@ fn self_skip(host: &HostImage, arch: CpuArch) -> Vec<String> {
         CpuArch::Ia32 => Some("\\EFI\\BOOT\\BOOTIA32.EFI"),
         CpuArch::Riscv64 => None,
     };
-    let mut skip = Vec::new();
+    let mut skip = [
+        r"\EFI\SBM\COMPONENTS\",
+        r"\EFI\SBM\SBM-*",
+        r"\EFI\BOOT\BOOTX64.EFI",
+        r"\EFI\BOOT\BOOTAA64.EFI",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
     match &host.path {
         Some(path) => {
             skip.push(normalize(path));

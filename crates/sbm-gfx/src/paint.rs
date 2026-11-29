@@ -27,17 +27,18 @@ fn on_accent_fg(accent: Rgba) -> Rgba {
 
 pub fn paint_splash(fb: &mut Framebuffer, dark: bool) {
     let mut renderer = TextRenderer::new(FontMode::AtkinsonNextMono, fb.height, UiScale::default());
-    paint_splash_with(fb, dark, false, &mut renderer);
+    paint_splash_with(fb, dark, false, false, &mut renderer);
 }
 
 pub fn paint_splash_with(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     fb.fill(theme.bg);
     let title = "Smart Boot Menu";
     let sub = "Pre-OS boot manager";
@@ -60,7 +61,7 @@ pub fn paint_splash_with(
 
 pub fn paint_menu(fb: &mut Framebuffer, cards: &[CardView], state: &MenuState) {
     let mut renderer = TextRenderer::new(FontMode::AtkinsonNextMono, fb.height, UiScale::default());
-    paint_menu_with(fb, cards, state, false, &mut renderer);
+    paint_menu_with(fb, cards, state, false, false, &mut renderer);
 }
 
 pub fn paint_menu_with(
@@ -68,10 +69,11 @@ pub fn paint_menu_with(
     cards: &[CardView],
     state: &MenuState,
     high_contrast: bool,
+    tinted: bool,
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(state.dark, high_contrast);
+    let theme = Theme::resolve_with(state.dark, high_contrast, tinted);
 
     let layout = layout_menu(
         fb.width,
@@ -223,7 +225,7 @@ pub fn paint_menu_with(
         );
     }
 
-    let hint = "Arrows move · Enter boot · Tab actions · T theme · C recovery · D diagnostics";
+    let hint = "Arrows move · Enter boot · Tab actions · T theme · G color · C recovery · D diagnostics";
     let cap_lm = renderer.line_metrics(TextRole::Caption);
     let footer_baseline = layout
         .footer
@@ -401,18 +403,19 @@ fn split_card_subtitle(subtitle: &str) -> Option<(&str, &str)> {
 
 pub fn paint_error(fb: &mut Framebuffer, dark: bool, message: &str) {
     let mut renderer = TextRenderer::new(FontMode::AtkinsonNextMono, fb.height, UiScale::default());
-    paint_error_with(fb, dark, false, message, &mut renderer);
+    paint_error_with(fb, dark, false, false, message, &mut renderer);
 }
 
 pub fn paint_error_with(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     message: &str,
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     fb.fill(theme.bg);
     let pad = (fb.width / 20).clamp(20, 72);
     let mut y = (fb.height / 10).clamp(28, 96);
@@ -450,18 +453,19 @@ pub fn paint_error_with(
 
 pub fn paint_diagnostics(fb: &mut Framebuffer, dark: bool, lines: &[&str]) {
     let mut renderer = TextRenderer::new(FontMode::AtkinsonNextMono, fb.height, UiScale::default());
-    paint_diagnostics_with(fb, dark, false, lines, &mut renderer);
+    paint_diagnostics_with(fb, dark, false, false, lines, &mut renderer);
 }
 
 pub fn paint_diagnostics_with(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     lines: &[&str],
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     fb.fill(theme.bg);
     let pad = (fb.width / 24).clamp(18, 64);
     let head_lm = renderer.line_metrics(TextRole::Heading);
@@ -495,7 +499,7 @@ pub fn paint_diagnostics_with(
 
     renderer.draw_top(
         fb,
-        "Esc closes · T theme",
+        "Esc closes · T theme · G color",
         pad,
         fb.height
             .saturating_sub(cap_lm.line_height)
@@ -518,6 +522,7 @@ pub fn paint_loading_with(
     fb: &mut Framebuffer,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
     target_name: &str,
     efi_path: &str,
     phase: LoadingPhase<'_>,
@@ -525,7 +530,7 @@ pub fn paint_loading_with(
     renderer: &mut TextRenderer<'_>,
 ) {
     renderer.set_display_height(fb.height);
-    let theme = Theme::resolve(dark, high_contrast);
+    let theme = Theme::resolve_with(dark, high_contrast, tinted);
     fb.fill(theme.bg);
 
     let card_w = (fb.width * 76 / 100).clamp(440.min(fb.width.saturating_sub(24)), 920);
@@ -826,7 +831,7 @@ mod tests {
         for mode in FontMode::ALL {
             let mut fb = Framebuffer::new(1024, 768);
             let mut tr = TextRenderer::new(mode, 768, UiScale::default());
-            paint_menu_with(&mut fb, &cards, &state, false, &mut tr);
+            paint_menu_with(&mut fb, &cards, &state, false, false, &mut tr);
             frames.push(fb.px);
         }
         assert_ne!(
@@ -855,6 +860,7 @@ mod tests {
                 fb,
                 true,
                 false,
+                false,
                 "Recovery Linux",
                 "\\EFI\\sbm\\recovery\\slot-a\\sbm-core-x86_64.efi",
                 phase,
@@ -882,11 +888,28 @@ mod tests {
         assert_eq!(fb0.pixel(512, 160).unwrap(), Theme::dark().card);
         assert_ne!(fb0.px, fb50.px);
         assert_ne!(fb_load.px, fb_handoff.px);
-        let accent_count = |fb: &Framebuffer| {
+        // Mono themes use the text color as the accent, so a global accent-pixel
+        // count also includes labels. The progress bar is the only long solid run.
+        let longest_accent_run = |fb: &Framebuffer| {
             let accent = Theme::dark().accent.0;
-            fb.px.iter().filter(|&&pixel| pixel == accent).count()
+            let mut best = 0usize;
+            for row in fb.px.chunks(fb.width as usize) {
+                let mut run = 0usize;
+                for pixel in row {
+                    if *pixel == accent {
+                        run += 1;
+                        best = best.max(run);
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+            best
         };
-        assert!(accent_count(&fb50) > accent_count(&fb_load));
-        assert_eq!(accent_count(&fb_load), accent_count(&fb_handoff));
+        assert!(longest_accent_run(&fb50) > longest_accent_run(&fb_load));
+        assert_eq!(
+            longest_accent_run(&fb_load),
+            longest_accent_run(&fb_handoff)
+        );
     }
 }

@@ -86,6 +86,8 @@ pub struct ExperimentalOptions {
     /// Vertical scroll offset (pixels) for the storage workspace.
     pub scroll_y: u32,
     pub high_contrast: bool,
+    /// Opt-in cool tint for surfaces and accents. Off keeps the UI black and white.
+    pub tinted: bool,
     pub detail: StorageDetail,
     /// Index in `spec.storage` of the drive whose Compact-mode hamburger
     /// overflow menu (`>4` OS targets) is currently open.
@@ -403,6 +405,10 @@ pub enum ExperimentalHit {
     SetDetail(StorageDetail),
     /// Clicking the `[ ? ]` toggle button to show/hide optional helper text.
     ToggleHints,
+    /// Clicking the Light/Dark button.
+    ToggleTheme,
+    /// Clicking the Color/Mono button.
+    ToggleTint,
     /// Clicking the 4th-slot hamburger overflow tile on a drive with >4 OS targets.
     ToggleOverflow(usize),
     /// Clicking the overflow popover's `[X]` button or clicking outside the popover.
@@ -422,6 +428,10 @@ pub struct LayoutHitMap {
     pub detail_detailed: Option<Rect>,
     /// Clickable `[ ? ]` button toggling optional helper/hint text.
     pub help_button: Option<Rect>,
+    /// Switches between the black and white themes.
+    pub theme_button: Option<Rect>,
+    /// Turns the opt-in color tint on or off.
+    pub tint_button: Option<Rect>,
     /// Clickable 4th-slot hamburger overflow tiles `(drive_index, rect)` in Compact mode.
     pub overflow_buttons: Vec<(usize, Rect)>,
     /// Open Compact-mode overflow popover geometry & interactive rows.
@@ -511,6 +521,12 @@ impl LayoutHitMap {
             if self.help_button.is_some_and(|r| r.contains(x, y)) {
                 return ExperimentalHit::ToggleHints;
             }
+            if self.theme_button.is_some_and(|r| r.contains(x, y)) {
+                return ExperimentalHit::ToggleTheme;
+            }
+            if self.tint_button.is_some_and(|r| r.contains(x, y)) {
+                return ExperimentalHit::ToggleTint;
+            }
             return ExperimentalHit::CloseOverflow;
         }
         // Abort `[X]` buttons always take highest priority so clicking `[X]` on
@@ -520,6 +536,12 @@ impl LayoutHitMap {
         }
         if self.help_button.is_some_and(|r| r.contains(x, y)) {
             return ExperimentalHit::ToggleHints;
+        }
+        if self.theme_button.is_some_and(|r| r.contains(x, y)) {
+            return ExperimentalHit::ToggleTheme;
+        }
+        if self.tint_button.is_some_and(|r| r.contains(x, y)) {
+            return ExperimentalHit::ToggleTint;
         }
         if self.detail_compact.is_some_and(|r| r.contains(x, y)) {
             return ExperimentalHit::SetDetail(StorageDetail::Compact);
@@ -614,8 +636,79 @@ struct Palette {
 }
 
 impl Palette {
-    fn resolve(dark: bool, high_contrast: bool) -> Self {
-        let base = Theme::resolve(dark, high_contrast);
+    fn resolve(dark: bool, high_contrast: bool, tinted: bool) -> Self {
+        let mut pal = Self::colored(dark, high_contrast);
+        if !tinted {
+            pal.neutralize(dark, high_contrast);
+        }
+        pal
+    }
+
+    /// Drop surface and accent color. Status and partition identity colors stay.
+    fn neutralize(&mut self, dark: bool, high_contrast: bool) {
+        let base = Theme::resolve_with(dark, high_contrast, false);
+        self.bg = base.bg;
+        self.header = base.header;
+        self.surface = base.card;
+        self.surface_selected = base.card_selected;
+        self.text = base.text;
+        self.muted = base.muted;
+        self.accent = base.accent;
+        self.focus = base.accent;
+        if dark {
+            self.surface_alt = Rgba::rgb(0x1C, 0x1C, 0x1C);
+            self.surface_hover = Rgba::rgb(0x2A, 0x2A, 0x2A);
+            self.unalloc_bg = Rgba::rgb(0x0A, 0x0A, 0x0A);
+            self.unalloc_hatch = Rgba::rgb(0x2E, 0x2E, 0x2E);
+            self.border = if high_contrast {
+                Rgba::rgb(0xFF, 0xFF, 0xFF)
+            } else {
+                Rgba::rgb(0x3A, 0x3A, 0x3A)
+            };
+            self.border_strong = if high_contrast {
+                Rgba::rgb(0xFF, 0xFF, 0xFF)
+            } else {
+                Rgba::rgb(0x6E, 0x6E, 0x6E)
+            };
+            self.grid_dot = Rgba::rgb(0x22, 0x22, 0x22);
+            self.eyebrow = if high_contrast {
+                Rgba::rgb(0xFF, 0xFF, 0xFF)
+            } else {
+                Rgba::rgb(0xC8, 0xC8, 0xC8)
+            };
+            self.on_accent = Rgba::rgb(0x00, 0x00, 0x00);
+        } else {
+            self.surface_alt = Rgba::rgb(0xF3, 0xF3, 0xF3);
+            self.surface_hover = Rgba::rgb(0xE6, 0xE6, 0xE6);
+            self.unalloc_bg = Rgba::rgb(0xF5, 0xF5, 0xF5);
+            self.unalloc_hatch = Rgba::rgb(0xC8, 0xC8, 0xC8);
+            self.border = if high_contrast {
+                Rgba::rgb(0x00, 0x00, 0x00)
+            } else {
+                Rgba::rgb(0xD0, 0xD0, 0xD0)
+            };
+            self.border_strong = if high_contrast {
+                Rgba::rgb(0x00, 0x00, 0x00)
+            } else {
+                Rgba::rgb(0x5A, 0x5A, 0x5A)
+            };
+            self.grid_dot = Rgba::rgb(0xE4, 0xE4, 0xE4);
+            self.eyebrow = if high_contrast {
+                Rgba::rgb(0x00, 0x00, 0x00)
+            } else {
+                Rgba::rgb(0x33, 0x33, 0x33)
+            };
+            self.on_accent = Rgba::rgb(0xFF, 0xFF, 0xFF);
+        }
+        self.tint_cpu = self.surface;
+        self.tint_mem = self.surface;
+        self.tint_gpu = self.surface;
+        self.tint_net = self.surface;
+        self.tint_sec = self.surface;
+    }
+
+    fn colored(dark: bool, high_contrast: bool) -> Self {
+        let base = Theme::resolve_with(dark, high_contrast, true);
         if high_contrast {
             if dark {
                 Self {
@@ -974,7 +1067,7 @@ pub fn paint_experimental_with(
 ) -> LayoutHitMap {
     let map = paint_experimental_base(fb, mode, spec, state, opts, renderer);
     if let Some((x, y)) = state.cursor {
-        draw_hardware_cursor(fb, x, y, state.dark, opts.high_contrast);
+        draw_hardware_cursor(fb, x, y, state.dark, opts.high_contrast, opts.tinted);
     }
     map
 }
@@ -1004,8 +1097,9 @@ pub fn draw_hardware_cursor(
     y: u32,
     dark: bool,
     high_contrast: bool,
+    tinted: bool,
 ) {
-    let pal = Palette::resolve(dark, high_contrast);
+    let pal = Palette::resolve(dark, high_contrast, tinted);
     draw_cursor(fb, x, y, pal.focus);
 }
 
@@ -1021,7 +1115,7 @@ fn render_mode(
     renderer: &mut TextRenderer<'_>,
     paint: bool,
 ) -> LayoutHitMap {
-    let pal = Palette::resolve(state.dark, opts.high_contrast);
+    let pal = Palette::resolve(state.dark, opts.high_contrast, opts.tinted);
     let m = Metrics::for_renderer(w, h, renderer);
     let mut hit = match mode {
         LayoutMode::Bento | LayoutMode::Classic => {
@@ -1312,7 +1406,7 @@ fn paint_bento(
         paint,
     );
     hw_hit.apply(&mut hit);
-    let (actions, help_btn) = draw_footer(
+    let (actions, help_btn, theme_btn, tint_btn) = draw_footer(
         fb,
         Rect {
             x: 0,
@@ -1329,6 +1423,8 @@ fn paint_bento(
     );
     hit.actions = actions;
     hit.help_button = help_btn;
+    hit.theme_button = theme_btn;
+    hit.tint_button = tint_btn;
     hit
 }
 
@@ -2025,7 +2121,7 @@ fn paint_schematic(
         paint,
     );
     hw_hit.apply(&mut hit);
-    let (actions, help_btn) = draw_footer(
+    let (actions, help_btn, theme_btn, tint_btn) = draw_footer(
         fb,
         Rect {
             x: 0,
@@ -2042,6 +2138,8 @@ fn paint_schematic(
     );
     hit.actions = actions;
     hit.help_button = help_btn;
+    hit.theme_button = theme_btn;
+    hit.tint_button = tint_btn;
     hit
 }
 
@@ -2235,7 +2333,7 @@ fn paint_storage_first(
         paint,
     );
     hw_hit.apply(&mut hit);
-    let (actions, help_btn) = draw_footer(
+    let (actions, help_btn, theme_btn, tint_btn) = draw_footer(
         fb,
         Rect {
             x: 0,
@@ -2252,6 +2350,8 @@ fn paint_storage_first(
     );
     hit.actions = actions;
     hit.help_button = help_btn;
+    hit.theme_button = theme_btn;
+    hit.tint_button = tint_btn;
     hit
 }
 
@@ -5332,7 +5432,7 @@ fn draw_footer(
     m: Metrics,
     renderer: &mut TextRenderer<'_>,
     paint: bool,
-) -> (Vec<Rect>, Option<Rect>) {
+) -> (Vec<Rect>, Option<Rect>, Option<Rect>, Option<Rect>) {
     if paint {
         fb.fill_rect(r.x, r.y, r.w, r.h, pal.header);
         fb.hline(r.x, r.y, r.w, pal.border);
@@ -5362,13 +5462,37 @@ fn draw_footer(
 
     // Left-aligned `[ ? ]` toggle button to show/hide optional helper text.
     let help_w = btn_h.clamp(22, 32);
+    let theme_label = if state.dark { "Light" } else { "Dark" };
+    let tint_label = if opts.tinted { "Mono" } else { "Color" };
+    let theme_w = (renderer.measure(theme_label, TextRole::Caption).width + 16).clamp(58, 88);
+    let tint_w = (renderer.measure(tint_label, TextRole::Caption).width + 16).clamp(58, 88);
     let help_rect = Rect {
         x: r.x + m.pad,
         y: btn_y,
         w: help_w,
         h: btn_h,
     };
-    let help_btn = (help_rect.x + help_rect.w + 8 <= start_x).then_some(help_rect);
+    let help_btn = (help_rect.x + help_rect.w + 6 <= start_x).then_some(help_rect);
+    let theme_x = help_btn
+        .map(|hr| hr.x + hr.w + 6)
+        .unwrap_or(r.x + m.pad);
+    let theme_rect = Rect {
+        x: theme_x,
+        y: btn_y,
+        w: theme_w,
+        h: btn_h,
+    };
+    let theme_btn = (theme_rect.x + theme_rect.w + 6 <= start_x).then_some(theme_rect);
+    let tint_x = theme_btn
+        .map(|br| br.x + br.w + 6)
+        .unwrap_or(theme_x);
+    let tint_rect = Rect {
+        x: tint_x,
+        y: btn_y,
+        w: tint_w,
+        h: btn_h,
+    };
+    let tint_btn = (tint_rect.x + tint_rect.w + 6 <= start_x).then_some(tint_rect);
 
     if paint {
         if let Some(hr) = help_btn {
@@ -5394,14 +5518,47 @@ fn draw_footer(
             );
             renderer.draw_centered(fb, "?", hr, TextRole::Body, fg);
         }
+        let paint_chip = |fb: &mut Framebuffer,
+                          rect: Rect,
+                          label: &str,
+                          active: bool,
+                          renderer: &mut TextRenderer<'_>| {
+            let hov = state.cursor.is_some_and(|(cx, cy)| rect.contains(cx, cy));
+            let (fill, border, fg) = if active {
+                (pal.focus, pal.focus, pal.on_accent)
+            } else if hov {
+                (pal.surface_hover, pal.border_strong, pal.text)
+            } else {
+                (pal.surface_alt, pal.border, pal.text)
+            };
+            draw_bento_panel(
+                fb,
+                rect,
+                fill,
+                border,
+                6,
+                if active || pal.high_contrast { 2 } else { 1 },
+            );
+            renderer.draw_centered(fb, label, rect, TextRole::Caption, fg);
+        };
+        if let Some(rect) = theme_btn {
+            paint_chip(fb, rect, theme_label, false, renderer);
+        }
+        if let Some(rect) = tint_btn {
+            paint_chip(fb, rect, tint_label, opts.tinted, renderer);
+        }
 
         if opts.show_hints {
             let hint = if m.compact {
-                "1-4 layout · V view · ? hints · T theme · +/- scale · F1 keys"
+                "1-4 layout · V view · ? hints · T/Light theme · G/Color tint"
             } else {
-                "1-4 layout · V compact/detailed · ? hints · F2 scen · F6 disc · F7 font · F8 HC · +/- scale · T theme · F1 keys"
+                "1-4 layout · V view · ? hints · T/Light theme · G/Color tint · F1 keys"
             };
-            let hint_x = help_btn.map(|hr| hr.x + hr.w + 10).unwrap_or(r.x + m.pad);
+            let hint_x = tint_btn
+                .or(theme_btn)
+                .or(help_btn)
+                .map(|hr| hr.x + hr.w + 10)
+                .unwrap_or(r.x + m.pad);
             let hint_w = start_x.saturating_sub(hint_x + 10);
             if hint_w > 24 {
                 renderer.draw_truncated(
@@ -5453,7 +5610,7 @@ fn draw_footer(
             renderer.draw_centered(fb, label, br, TextRole::Caption, text_col);
         }
     }
-    (actions, help_btn)
+    (actions, help_btn, theme_btn, tint_btn)
 }
 
 fn draw_eyebrow(

@@ -8,6 +8,7 @@
 //!   suffix when the working tree has uncommitted changes.
 
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,6 +33,59 @@ fn main() {
 
     println!("cargo:rustc-env=SBM_VERSION={version}");
     println!("cargo:rustc-env=SBM_SOURCE_VERSION={source_version}");
+    emit_component_metadata(dir);
+}
+
+fn emit_component_metadata(dir: &Path) {
+    fn setting<T: core::str::FromStr>(name: &str, default: T) -> T {
+        println!("cargo:rerun-if-env-changed={name}");
+        match env::var(name) {
+            Ok(value) => value.parse().unwrap_or_else(|_| panic!("invalid {name}")),
+            Err(env::VarError::NotPresent) => default,
+            Err(err) => panic!("invalid {name}: {err}"),
+        }
+    }
+
+    for name in [
+        "UEFI_BASE_ABI",
+        "UEFI_BASE_EPOCH_UEFI_BOOT",
+        "UEFI_BASE_EPOCH_UEFI_UI",
+        "UEFI_BASE_EPOCH_UEFI_BUNDLE",
+        "UEFI_BASE_EPOCH_UEFI_LOGO",
+    ] {
+        let value = setting(name, 1u32);
+        println!("cargo:rustc-env={name}={value}");
+    }
+    let git_unix = git_output(dir, &["log", "-1", "--format=%ct"])
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let source_unix = setting("SOURCE_DATE_EPOCH", git_unix);
+    let build_unix = setting("UEFI_BUILD_UNIX", source_unix);
+    assert!(build_unix >= 0, "invalid UEFI_BUILD_UNIX");
+    println!("cargo:rustc-env=UEFI_BUILD_UNIX={build_unix}");
+
+    let production = setting("SBM_PRODUCTION_TRUST", 1u8);
+    assert!(production <= 1, "SBM_PRODUCTION_TRUST must be 0 or 1");
+    println!("cargo:rustc-env=SBM_PRODUCTION_TRUST={production}");
+
+    println!("cargo:rerun-if-env-changed=SBM_RELEASE_KEYS");
+    let keys = match env::var_os("SBM_RELEASE_KEYS").filter(|value| !value.is_empty()) {
+        Some(path) => {
+            let path = dir.join("../..").join(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let file = std::fs::File::open(path).expect("open SBM_RELEASE_KEYS");
+            let mut bytes = Vec::new();
+            file.take(16 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .expect("read SBM_RELEASE_KEYS");
+            sbm_verify::parse_trust_keys(&bytes, sbm_types::KeyScope::Release)
+                .expect("SBM_RELEASE_KEYS must contain a valid release public key set");
+            bytes
+        }
+        None => br#"{"schema_version":"1.0","scope":"release","keys":[]}"#.to_vec(),
+    };
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out.join("component-release-keys.json"), keys).expect("write release keys");
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
