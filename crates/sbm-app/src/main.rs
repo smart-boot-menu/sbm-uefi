@@ -4,8 +4,10 @@
 extern crate alloc;
 
 mod chainload;
+mod dashboard;
 mod firmware;
 mod present;
+mod progress;
 mod volume;
 
 use alloc::string::String;
@@ -14,13 +16,17 @@ use core::cell::OnceCell;
 use core::time::Duration;
 
 use sbm_boot::{ParsedLoadOption, Volume, normalize, parse_load_option};
+use sbm_gfx::hardware::{
+    ExperimentalHit, ExperimentalOptions, LayoutHitMap, LayoutMode, StorageDetail,
+    draw_hardware_cursor, paint_experimental_base,
+};
 use sbm_gfx::{
-    Focus, FontMode, Framebuffer, Input, MenuState, Outcome, Screen, TextRenderer, UiScale,
-    layout_menu, paint_splash_with, step,
+    Focus, FontMode, Framebuffer, Input, LoadingPhase, MenuState, Outcome, Screen, TextRenderer,
+    UiScale, layout_menu, paint_splash_with, step,
 };
 use sbm_menu::flow::{HandoffVar, LaunchResult, Picker, Platform};
 use sbm_menu::{
-    DiagFacts, NO_RECOVERY_MESSAGE, Pointer, arch_name, menu_input, paint_current_with,
+    DiagFacts, Key, NO_RECOVERY_MESSAGE, Pointer, arch_name, menu_input, paint_current_with,
     recovery_position,
 };
 use sbm_types::{CpuArch, PlatformCapabilities, SecureBootState};
@@ -31,6 +37,7 @@ use uefi::proto::tcg::v2::Tcg as Tcg2;
 use uefi::{Status, entry, helpers};
 
 use crate::chainload::chainload;
+use crate::dashboard::{build_uefi_system_spec, load_ui_config};
 use crate::firmware::{cpu_arch, firmware_unix, mark, poll_key};
 use crate::present::{Mouse, Screen as Gop};
 use crate::volume::{Disk, HostImage, host_image, scan_disks};
@@ -45,6 +52,12 @@ sbm,1,Smart Boot Menu,sbm,1,https://github.com/smart-boot-menu/sbm-uefi\n";
 fn main() -> Status {
     let _ = helpers::init();
     let _ = boot::set_watchdog_timer(0, 0, None);
+    mark(&alloc::format!(
+        "sbm {} ({}, {})",
+        env!("SBM_VERSION"),
+        env!("SBM_SOURCE_VERSION"),
+        arch_name(cpu_arch())
+    ));
     let _keep = SBAT[0];
     if core::str::from_utf8(&SBAT).is_ok_and(|text| text.contains("sbat,1,")) {
         mark("sbat ok");
@@ -148,7 +161,9 @@ struct Facts {
     ram_mib: Option<u64>,
 }
 
-/// Snapshot of visual state that triggers a frame redraw in the UEFI event loop.
+/// Snapshot of visual state that requires a full UI base repaint (excluding
+/// pure cursor movement within the same hover target, which is composited
+/// directly onto the backbuffer in O(cursor_area) time).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FrameKey {
     screen: Screen,
@@ -157,13 +172,35 @@ struct FrameKey {
     selected: usize,
     action: usize,
     countdown_sec: Option<u32>,
-    anim_ms: u32,
-    cursor: Option<(u32, u32)>,
+    cloud_checking: bool,
+    anim_step: u32,
+    hover: ExperimentalHit,
+    classic_cursor: Option<(u32, u32)>,
     message_len: usize,
+    layout: LayoutMode,
+    detail: StorageDetail,
+    overflow_drive: Option<usize>,
+    show_hints: bool,
+    scroll_x: u32,
+    scroll_y: u32,
 }
 
 impl FrameKey {
-    fn of(state: &MenuState) -> Self {
+    fn of(
+        state: &MenuState,
+        layout: LayoutMode,
+        opts: ExperimentalOptions,
+        hit_map: &LayoutHitMap,
+    ) -> Self {
+        let experimental = layout != LayoutMode::Classic && state.screen == Screen::Menu;
+        let hover = if experimental {
+            state
+                .cursor
+                .map(|(x, y)| hit_map.hit_test_experimental(x, y))
+                .unwrap_or(ExperimentalHit::None)
+        } else {
+            ExperimentalHit::None
+        };
         Self {
             screen: state.screen,
             dark: state.dark,
@@ -171,10 +208,31 @@ impl FrameKey {
             selected: state.selected,
             action: state.action,
             countdown_sec: state.countdown_ms.map(|ms| ms.div_ceil(1000)),
-            anim_ms: state.anim_ms,
-            cursor: state.cursor,
+            cloud_checking: opts.cloud_checking,
+            anim_step: state.anim_ms.div_ceil(40),
+            hover,
+            classic_cursor: if experimental { None } else { state.cursor },
             message_len: state.message.len(),
+            layout,
+            detail: opts.detail,
+            overflow_drive: opts.overflow_drive,
+            show_hints: opts.show_hints,
+            scroll_x: opts.scroll_x,
+            scroll_y: opts.scroll_y,
         }
+    }
+}
+
+fn copy_cursor_patch(dst: &mut Framebuffer, src: &Framebuffer, pos: (u32, u32)) {
+    let x0 = pos.0.saturating_sub(2) as usize;
+    let y0 = pos.1.saturating_sub(2) as usize;
+    let x1 = pos.0.saturating_add(16).min(dst.width) as usize;
+    let y1 = pos.1.saturating_add(20).min(dst.height) as usize;
+    let w = dst.width as usize;
+    for y in y0..y1 {
+        let start = y * w + x0;
+        let end = y * w + x1;
+        dst.px[start..end].copy_from_slice(&src.px[start..end]);
     }
 }
 
@@ -192,6 +250,8 @@ fn run() -> ! {
     let mut fb = Framebuffer::new(width, height);
     let mut text = TextRenderer::new(FontMode::AtkinsonNextMono, height, UiScale::default());
     if let Some(screen) = gop.as_mut() {
+        firmware::set_graphics_active(true);
+        firmware::disable_text_cursor();
         paint_splash_with(&mut fb, true, false, &mut text);
         screen.present(&fb);
         mark(&alloc::format!("gop {}", screen.describe()));
@@ -207,6 +267,20 @@ fn run() -> ! {
 
     let before_pages = conventional_pages();
     let disks = scan_disks(&host);
+    let ui_cfg = load_ui_config(&disks);
+
+    // Optional pluggable custom UI binary (`EFI/SBM/bundle.json` -> `custom_ui_efi`).
+    if let Some(custom_path) = ui_cfg.custom_ui_efi.as_deref()
+        && let Some(boot_disk) = disks.iter().find(|d| d.boot)
+        && boot_disk.volume.exists(custom_path)
+    {
+        mark(&alloc::format!("custom_ui {custom_path}"));
+        let device_path = boot_disk.volume.device_path().to_vec();
+        let _ = chainload(&device_path, custom_path, None, &mut || {});
+        boot_disk.volume.forget_root();
+        let _ = boot::set_watchdog_timer(0, 0, None);
+    }
+
     let skip = self_skip(&host, arch);
     let options = firmware::boot_entries()
         .iter()
@@ -237,24 +311,103 @@ fn run() -> ! {
             picker.entries[index].item.target.display_name
         ));
     }
+    let secure_boot = firmware::secure_boot_state();
+    let ram_mib = firmware::ram_mib();
+    let tpm_present = firmware::protocol_present::<Tcg2>() || firmware::protocol_present::<Tcg1>();
     let facts = Facts {
         firmware: firmware::firmware_summary(),
-        secure_boot: firmware::secure_boot_state(),
+        secure_boot,
         display: gop.as_ref().map(Gop::describe),
-        ram_mib: firmware::ram_mib(),
+        ram_mib,
     };
+    let spec = build_uefi_system_spec(
+        &platform.disks,
+        &picker,
+        arch,
+        width,
+        height,
+        ram_mib,
+        secure_boot,
+        tpm_present,
+        network_present(),
+    );
+    let mut layout = ui_cfg.layout;
+    let mut opts = ExperimentalOptions {
+        detail: ui_cfg.detail,
+        ..ExperimentalOptions::default()
+    };
+    mark(&alloc::format!(
+        "ui layout={} detail={}",
+        layout.id(),
+        opts.detail.id()
+    ));
+
     let discovery_us = picker.timings.discovery_us;
-    let mut state = picker.initial_state(true);
+    let mut state = picker.initial_state(ui_cfg.dark);
+    // Default boot-ASAP behavior: if policy did not already start a countdown
+    // or one-shot boot, start the configured Cloud Check (10s default) or
+    // bypassed local timer, highlighting the fallback target with the same UX.
+    if state.screen == Screen::Menu
+        && state.countdown_ms.is_none()
+        && !picker.visible.is_empty()
+        && early.is_none()
+        && !picker.return_requested()
+    {
+        let fallback_card = picker
+            .visible
+            .iter()
+            .enumerate()
+            .find(|(_, entry_idx)| {
+                let item = &picker.entries[**entry_idx].item;
+                item.target.kind != sbm_types::BootTargetKind::SbmCore && sbm_boot::selectable(item)
+            })
+            .map(|(card_idx, _)| card_idx)
+            .unwrap_or(state.selected);
+        state.selected = fallback_card;
+        let timeout_s = if ui_cfg.cloud_check {
+            opts.cloud_checking = true;
+            ui_cfg.cloud_timeout_seconds
+        } else {
+            opts.cloud_checking = false;
+            ui_cfg.local_timeout_seconds
+        };
+        let ms = u32::from(timeout_s).saturating_mul(1000);
+        state.countdown_ms = Some(ms);
+        state.countdown_total_ms = ms;
+        let fallback_name = picker
+            .entry_for_card(fallback_card)
+            .map(|idx| picker.entries[idx].item.target.display_name.as_str())
+            .unwrap_or("default");
+        mark(&alloc::format!(
+            "boot_timer mode={} timeout_s={} fallback={}",
+            if ui_cfg.cloud_check { "cloud" } else { "local" },
+            timeout_s,
+            fallback_name
+        ));
+    }
+    let mut base_fb = Framebuffer::new(width, height);
     let mut mouse = Mouse::open(width, height);
-    paint_current_with(
-        &mut fb,
-        &picker.entries,
-        &picker.visible,
+    let mut hit_map = paint_frame(
+        &mut base_fb,
+        layout,
+        &spec,
+        &picker,
+        &facts,
         &state,
-        &diag_lines(&picker, &facts, first_frame_us, discovery_us, None),
-        false,
+        opts,
+        first_frame_us,
+        discovery_us,
+        None,
         &mut text,
     );
+    fb.px.copy_from_slice(&base_fb.px);
+    if let Some((cx, cy)) = state.cursor
+        && layout != LayoutMode::Classic
+        && state.screen == Screen::Menu
+    {
+        draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+    }
+    let mut drawn_cursor = state.cursor;
     if let Some(screen) = gop.as_mut() {
         screen.present(&fb);
     }
@@ -276,7 +429,7 @@ fn run() -> ! {
             picker.visible.len()
         ),
     );
-    let mut last_frame = FrameKey::of(&state);
+    let mut last_frame = FrameKey::of(&state, layout, opts, &hit_map);
     let mut pending = early;
     if state.countdown_ms == Some(0)
         && let Some(index) = picker.entry_for_card(state.selected)
@@ -287,6 +440,10 @@ fn run() -> ! {
             index,
             &mut state,
             first_frame_us,
+            &mut fb,
+            gop.as_mut(),
+            &mut text,
+            opts.high_contrast,
         );
     }
 
@@ -302,17 +459,122 @@ fn run() -> ! {
         if sample.active {
             state.cursor = Some((sample.x, sample.y));
         }
+
+        // Handle modular UI hotkeys (`v` detail, `l` layout preset, `h`/`?` hints).
+        let mut consumed_key = false;
+        if let Some(Key::Char(ch)) = key {
+            match ch {
+                'v' | 'V' => {
+                    opts.detail = opts.detail.toggle();
+                    opts.overflow_drive = None;
+                    consumed_key = true;
+                }
+                'l' | 'L' => {
+                    layout = layout.next();
+                    opts.overflow_drive = None;
+                    opts.scroll_x = 0;
+                    opts.scroll_y = 0;
+                    consumed_key = true;
+                }
+                '?' | 'h' | 'H' => {
+                    opts.show_hints = !opts.show_hints;
+                    consumed_key = true;
+                }
+                _ => {}
+            }
+        }
+
+        let effective_key = if consumed_key { None } else { key };
         let cards = picker.visible.len();
-        let cols = layout_menu(width, height, cards, 3, state.selected).cols;
-        let pointer = Pointer {
-            x: sample.x,
-            y: sample.y,
-            moved: sample.moved,
-            clicked: sample.clicked,
-        };
-        let pressed = key.is_some();
-        let input = menu_input(key, &pointer, width, height, cards, state.selected);
-        if pressed {
+        let mut input = None;
+        let mut force_redraw = false;
+
+        if layout != LayoutMode::Classic && state.screen == Screen::Menu && sample.clicked {
+            match hit_map.hit_test_experimental(sample.x, sample.y) {
+                ExperimentalHit::Card(idx) => {
+                    opts.overflow_drive = None;
+                    if idx == state.selected {
+                        input = Some(Input::Activate);
+                    } else {
+                        state.selected = idx;
+                        state.focus = Focus::Cards;
+                        state.countdown_ms = None;
+                        force_redraw = true;
+                    }
+                }
+                ExperimentalHit::Action(act) => {
+                    opts.overflow_drive = None;
+                    state.focus = Focus::Actions;
+                    state.action = act;
+                    input = Some(Input::Activate);
+                }
+                ExperimentalHit::AbortAutoboot => {
+                    state.countdown_ms = None;
+                    force_redraw = true;
+                }
+                ExperimentalHit::SetDetail(detail) => {
+                    opts.detail = detail;
+                    opts.overflow_drive = None;
+                    force_redraw = true;
+                }
+                ExperimentalHit::ToggleHints => {
+                    opts.show_hints = !opts.show_hints;
+                    force_redraw = true;
+                }
+                ExperimentalHit::ToggleOverflow(drive) => {
+                    opts.overflow_drive = if opts.overflow_drive == Some(drive) {
+                        None
+                    } else {
+                        Some(drive)
+                    };
+                    force_redraw = true;
+                }
+                ExperimentalHit::CloseOverflow => {
+                    opts.overflow_drive = None;
+                    force_redraw = true;
+                }
+                ExperimentalHit::ScrollDelta(delta) => {
+                    opts.scroll_y = apply_scroll(opts.scroll_y, delta, hit_map.max_scroll_y);
+                    force_redraw = true;
+                }
+                ExperimentalHit::ScrollTo(pos) => {
+                    opts.scroll_y = pos.min(hit_map.max_scroll_y);
+                    force_redraw = true;
+                }
+                ExperimentalHit::ScrollXDelta(delta) => {
+                    opts.scroll_x = apply_scroll(opts.scroll_x, delta, hit_map.max_scroll_x);
+                    force_redraw = true;
+                }
+                ExperimentalHit::ScrollXTo(pos) => {
+                    opts.scroll_x = pos.min(hit_map.max_scroll_x);
+                    force_redraw = true;
+                }
+                ExperimentalHit::None => {}
+            }
+        }
+
+        if input.is_none() {
+            let pointer = if layout == LayoutMode::Classic || state.screen != Screen::Menu {
+                Pointer {
+                    x: sample.x,
+                    y: sample.y,
+                    moved: sample.moved,
+                    clicked: sample.clicked,
+                }
+            } else {
+                Pointer::default()
+            };
+            input = menu_input(
+                effective_key,
+                &pointer,
+                width,
+                height,
+                cards,
+                state.selected,
+            );
+        }
+
+        if effective_key.is_some() {
             match input {
                 Some(Input::Activate) => mark("key ret"),
                 Some(Input::Theme) => mark("key t"),
@@ -320,8 +582,13 @@ fn run() -> ! {
                 _ => {}
             }
         }
+
+        let cols = if layout == LayoutMode::Classic {
+            layout_menu(width, height, cards, 3, state.selected).cols
+        } else {
+            hit_map.cols.max(1)
+        };
         let outcome = step(&mut state, input, cards, cols, dt_ms);
-        let mut force_redraw = false;
         match outcome {
             Outcome::Boot => {
                 if let Some(index) = picker.entry_for_card(state.selected) {
@@ -331,6 +598,10 @@ fn run() -> ! {
                         index,
                         &mut state,
                         first_frame_us,
+                        &mut fb,
+                        gop.as_mut(),
+                        &mut text,
+                        opts.high_contrast,
                     );
                     force_redraw = true;
                 }
@@ -343,6 +614,10 @@ fn run() -> ! {
                         index,
                         &mut state,
                         first_frame_us,
+                        &mut fb,
+                        gop.as_mut(),
+                        &mut text,
+                        opts.high_contrast,
                     );
                     force_redraw = true;
                 }
@@ -364,60 +639,166 @@ fn run() -> ! {
             Outcome::Action(2) => firmware::shutdown(),
             Outcome::Action(_) | Outcome::Exit | Outcome::None => {}
         }
-        let frame_key = FrameKey::of(&state);
+        if state.countdown_ms.is_none() && opts.cloud_checking {
+            opts.cloud_checking = false;
+            force_redraw = true;
+        }
+        let frame_key = FrameKey::of(&state, layout, opts, &hit_map);
+        let experimental = layout != LayoutMode::Classic && state.screen == Screen::Menu;
         if force_redraw || frame_key != last_frame {
-            paint_current_with(
-                &mut fb,
-                &picker.entries,
-                &picker.visible,
+            hit_map = paint_frame(
+                &mut base_fb,
+                layout,
+                &spec,
+                &picker,
+                &facts,
                 &state,
-                &diag_lines(
-                    &picker,
-                    &facts,
-                    first_frame_us,
-                    discovery_us,
-                    Some(menu_ready_us),
-                ),
-                false,
+                opts,
+                first_frame_us,
+                discovery_us,
+                Some(menu_ready_us),
                 &mut text,
             );
+            fb.px.copy_from_slice(&base_fb.px);
+            if experimental && let Some((cx, cy)) = state.cursor {
+                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+            }
+            drawn_cursor = state.cursor;
             if let Some(screen) = gop.as_mut() {
                 screen.present(&fb);
             }
-            last_frame = frame_key;
+            last_frame = FrameKey::of(&state, layout, opts, &hit_map);
+        } else if experimental && state.cursor != drawn_cursor {
+            // Fast O(cursor_area) cursor overlay update: zero full-screen
+            // software repaint and dirty-band GOP.Blt of only the cursor box.
+            if let Some(prev) = drawn_cursor {
+                copy_cursor_patch(&mut fb, &base_fb, prev);
+            }
+            if let Some((cx, cy)) = state.cursor {
+                draw_hardware_cursor(&mut fb, cx, cy, state.dark, opts.high_contrast);
+            }
+            drawn_cursor = state.cursor;
+            if let Some(screen) = gop.as_mut() {
+                screen.present(&fb);
+            }
         }
-        boot::stall(Duration::from_millis(16));
+        if !sample.moved && key.is_none() {
+            boot::stall(Duration::from_millis(8));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_frame(
+    fb: &mut Framebuffer,
+    layout: LayoutMode,
+    spec: &sbm_gfx::hardware::SystemSpec,
+    picker: &Picker,
+    facts: &Facts,
+    state: &MenuState,
+    opts: ExperimentalOptions,
+    first_frame_us: u64,
+    discovery_us: u64,
+    menu_ready_us: Option<u64>,
+    text: &mut TextRenderer<'_>,
+) -> LayoutHitMap {
+    if layout != LayoutMode::Classic && state.screen == Screen::Menu {
+        paint_experimental_base(fb, layout, spec, state, opts, text)
+    } else {
+        paint_current_with(
+            fb,
+            &picker.entries,
+            &picker.visible,
+            state,
+            &diag_lines(picker, facts, first_frame_us, discovery_us, menu_ready_us),
+            false,
+            text,
+        );
+        LayoutHitMap::default()
+    }
+}
+
+fn apply_scroll(current: u32, delta: i32, max: u32) -> u32 {
+    if delta < 0 {
+        current.saturating_sub(delta.unsigned_abs())
+    } else {
+        current.saturating_add(delta as u32).min(max)
     }
 }
 
 /// Prepare (checks, verification, persistence, handoff), then `LoadImage`
 /// and `StartImage`. Any problem ends on the error screen; nothing else is
 /// started in its place.
+#[allow(clippy::too_many_arguments)]
 fn boot_entry(
     platform: &mut UefiPlatform,
     picker: &mut Picker,
     index: usize,
     state: &mut MenuState,
     first_frame_us: u64,
+    fb: &mut Framebuffer,
+    gop: Option<&mut Gop>,
+    text: &mut TextRenderer<'_>,
+    high_contrast: bool,
 ) {
     state.countdown_ms = None;
-    let message = match picker.prepare(platform, index, first_frame_us) {
-        Err(message) => Some(message),
-        Ok(plan) => {
-            let device_path = platform.disks[plan.volume].volume.device_path().to_vec();
-            let result = chainload(
-                &device_path,
-                &plan.path,
-                plan.load_options.as_deref(),
-                &mut || picker.loaded(platform, &plan),
-            );
-            for disk in &platform.disks {
-                disk.volume.forget_root();
+    let (target_name, efi_path, is_recovery) = picker
+        .entries
+        .get(index)
+        .map(|entry| {
+            let target = &entry.item.target;
+            (
+                target.display_name.clone(),
+                target.efi_path.clone().unwrap_or_default(),
+                target.kind == sbm_types::BootTargetKind::SbmCore,
+            )
+        })
+        .unwrap_or_else(|| (String::from("Operating System"), String::new(), false));
+    let mut progress_ui = progress::LaunchProgress::new(
+        fb,
+        gop,
+        text,
+        platform.clock,
+        state.dark,
+        high_contrast,
+        &target_name,
+        &efi_path,
+    );
+    progress_ui.update(
+        5,
+        if is_recovery {
+            "Preparing Recovery Linux..."
+        } else {
+            "Preparing boot entry..."
+        },
+        Some(&alloc::format!("Selected target: {target_name}")),
+    );
+    // SAFETY: `progress_ui` remains pinned on this stack frame and is not
+    // touched directly until `_guard` drops at the end of this block.
+    let message = {
+        let _guard = unsafe { progress::ScopeGuard::install(&mut progress_ui) };
+        match picker.prepare(platform, index, first_frame_us) {
+            Err(message) => Some(message),
+            Ok(plan) => {
+                progress::wait(LoadingPhase::FirmwareLoad, "Calling UEFI LoadImage");
+                let device_path = platform.disks[plan.volume].volume.device_path().to_vec();
+                let result = chainload(
+                    &device_path,
+                    &plan.path,
+                    plan.load_options.as_deref(),
+                    &mut || {
+                        picker.loaded(platform, &plan);
+                        progress::wait(LoadingPhase::Handoff, "Invoking UEFI StartImage");
+                    },
+                );
+                for disk in &platform.disks {
+                    disk.volume.forget_root();
+                }
+                if let LaunchResult::Returned { status, .. } = &result {
+                    firmware::lab_marker("chainload-returned", &alloc::format!("status={status}"));
+                }
+                picker.finish(platform, &plan, &result)
             }
-            if let LaunchResult::Returned { status, .. } = &result {
-                firmware::lab_marker("chainload-returned", &alloc::format!("status={status}"));
-            }
-            picker.finish(platform, &plan, &result)
         }
     };
     match message {

@@ -687,6 +687,7 @@ dependencies = [
  "sbm-gfx",
  "sbm-protocol 0.1.0 (git+https://github.com/smart-boot-menu/sbm-common?rev=abe3029c831f05d77d10cfb214a0c236903d00d9)",
  "sbm-types 0.1.0 (git+https://github.com/smart-boot-menu/sbm-common?rev=abe3029c831f05d77d10cfb214a0c236903d00d9)",
+ "serde_json",
 ]
 
 [[package]]

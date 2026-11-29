@@ -56,8 +56,36 @@ pub fn discover_volume(
     scan_bls(vol, arch, skip_paths, &mut out);
     scan_linux_dir(vol, arch, skip_paths, &mut out);
     scan_efi_tree(vol, arch, skip_paths, &mut out);
+    prune_internal_fallback_duplicates(vol, &mut out);
     sort_discovered(&mut out);
     out
+}
+
+/// Suppress redundant `\EFI\BOOT\BOOT*.EFI` fallback copies on internal
+/// (non-removable) ESPs whenever a named OS loader is already discovered on
+/// the same volume (Windows and GRUB routinely duplicate their loader there).
+fn prune_internal_fallback_duplicates(vol: &dyn Volume, out: &mut Vec<DiscoveredTarget>) {
+    if vol.removable() {
+        return;
+    }
+    let has_named = out.iter().any(|item| !is_fallback_boot_entry(item));
+    if has_named {
+        out.retain(|item| !is_fallback_boot_entry(item));
+    }
+}
+
+fn is_fallback_boot_entry(item: &DiscoveredTarget) -> bool {
+    let Some(path) = item.target.efi_path.as_deref() else {
+        return false;
+    };
+    let upper = normalize_upper(path);
+    matches!(
+        upper.as_str(),
+        r"\EFI\BOOT\BOOTX64.EFI"
+            | r"\EFI\BOOT\BOOTAA64.EFI"
+            | r"\EFI\BOOT\BOOTIA32.EFI"
+            | r"\EFI\BOOT\BOOTRISCV64.EFI"
+    )
 }
 
 pub fn add_load_options(
@@ -302,7 +330,7 @@ fn recovery_entry(vol: &dyn Volume, arch: CpuArch, path: &str) -> DiscoveredTarg
     DiscoveredTarget {
         target: BootTarget {
             id: recovery_target_id(RECOVERY_SLOT),
-            display_name: String::from("SBM Core Slot A"),
+            display_name: String::from("Recovery Linux"),
             os_family: OsFamily::Recovery,
             kind: BootTargetKind::SbmCore,
             arch,
@@ -332,7 +360,7 @@ fn ineligible_recovery(
 ) -> DiscoveredTarget {
     let mut found = recovery_entry(vol, arch, path);
     found.healthy = false;
-    found.target.display_name = String::from("SBM Core Slot A (unavailable)");
+    found.target.display_name = String::from("Recovery Linux (unavailable)");
     found.problem = Some(problem.to_string());
     found
 }
@@ -621,6 +649,10 @@ fn classify(vol: &dyn Volume, vendor: &str, file: &str) -> (String, OsFamily, &'
         "freebsd" => ("FreeBSD".to_string(), OsFamily::Bsd),
         "netbsd" => ("NetBSD".to_string(), OsFamily::Bsd),
         "openbsd" => ("OpenBSD".to_string(), OsFamily::Bsd),
+        "grub" => (
+            probe_grub_primary_title(vol).unwrap_or_else(|| "Linux (GRUB)".to_string()),
+            OsFamily::Linux,
+        ),
         "systemd" => ("systemd-boot".to_string(), OsFamily::Linux),
         "refind" => ("rEFInd".to_string(), OsFamily::Other),
         "limine" => ("Limine".to_string(), OsFamily::Other),
@@ -634,6 +666,46 @@ fn classify(vol: &dyn Volume, vendor: &str, file: &str) -> (String, OsFamily, &'
         _ => (vendor.to_string(), OsFamily::Other),
     };
     (name, family, hint)
+}
+
+/// Inspect `grub.cfg` on the same ESP (bounded read) to recover the real Linux
+/// distribution name (e.g. `Arch Linux`) for a generic `\EFI\GRUB\grubx64.efi`.
+fn probe_grub_primary_title(vol: &dyn Volume) -> Option<String> {
+    for cfg_path in [
+        r"\grub\grub.cfg",
+        r"\EFI\GRUB\grub.cfg",
+        r"\boot\grub\grub.cfg",
+    ] {
+        let Ok(bytes) = vol.read_prefix(cfg_path, 64 * 1024) else {
+            continue;
+        };
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for raw_line in text.lines() {
+            let line = raw_line.trim_start();
+            let Some(rest) = line.strip_prefix("menuentry") else {
+                continue;
+            };
+            if !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let rest = rest.trim_start();
+            let quote = rest.chars().next()?;
+            if quote != '\'' && quote != '"' {
+                continue;
+            }
+            let inner = &rest[1..];
+            let Some(end) = inner.find(quote) else {
+                continue;
+            };
+            let title = inner[..end].trim();
+            if !title.is_empty() && !title.eq_ignore_ascii_case("UEFI Firmware Settings") {
+                return Some(title.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,6 +1021,24 @@ mod tests {
                 .map(|item| item.target.id.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn grub_discovers_distro_title_and_prunes_internal_fallback_duplicates() {
+        let vol = MemoryVolume::new(guid(), false, "NVME-BOOT");
+        let x64 = fake_pe(MACHINE_X64);
+        vol.write(r"\EFI\BOOT\BOOTX64.EFI", &x64).unwrap();
+        vol.write(r"\EFI\GRUB\grubx64.efi", &x64).unwrap();
+        vol.write(
+            r"\grub\grub.cfg",
+            b"menuentry 'Arch Linux' --class arch {\n  linux /vmlinuz-linux-cachyos\n}\n",
+        )
+        .unwrap();
+
+        let found = discover_volume(&vol, CpuArch::X86_64, &[]);
+        assert_eq!(found.len(), 1, "fallback BOOTX64.EFI should be pruned: {found:?}");
+        assert_eq!(found[0].target.display_name, "Arch Linux");
+        assert_eq!(found[0].target.os_family, OsFamily::Linux);
     }
 
     #[test]

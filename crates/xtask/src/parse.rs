@@ -12,7 +12,7 @@ pub fn require_targets(log: &str) -> Result<(), String> {
         "Ubuntu",
         "systemd-boot",
         "Fedora Linux",
-        "SBM Core Slot A",
+        "Recovery Linux",
     ] {
         let line = format!("SBM_MARK target {name}");
         if !log.lines().any(|item| item.trim() == line) {
@@ -72,7 +72,7 @@ SBM_MARK target Windows
 SBM_MARK target Ubuntu
 SBM_MARK target systemd-boot
 SBM_MARK target Fedora Linux
-SBM_MARK target SBM Core Slot A
+SBM_MARK target Recovery Linux
 SBM_MARK menu_ready us=15000
 SBM_MARK fixture_started
 noise SBM_MARK target sbm

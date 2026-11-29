@@ -134,6 +134,7 @@ pub struct LaunchPlan {
     /// The exact `current.json` bytes for a recovery launch.
     pub handoff: Option<Vec<u8>>,
     pub attempt_id: String,
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +233,24 @@ impl Picker {
             integrity_note: None,
         };
         match request {
+            Some(Ok(accepted)) if accepted.target_id.as_str() == "sbm:picker" => {
+                log_switcher(
+                    platform,
+                    accepted.target_id.as_str(),
+                    &accepted.request_id,
+                    "picker_opened",
+                    "",
+                );
+                picker.resolved = menu(picker.resolved.highlight.clone(), "core-return-to-picker");
+            }
             Some(Ok(accepted)) if !user_key_held => {
+                log_switcher(
+                    platform,
+                    accepted.target_id.as_str(),
+                    &accepted.request_id,
+                    "accepted",
+                    "",
+                );
                 platform.mark(&alloc::format!(
                     "request accepted {}",
                     accepted.target_id.as_str()
@@ -246,7 +264,16 @@ impl Picker {
                 };
                 picker.request = Some(accepted);
             }
-            Some(Ok(_)) => platform.mark("request ignored local-key"),
+            Some(Ok(accepted)) => {
+                log_switcher(
+                    platform,
+                    accepted.target_id.as_str(),
+                    &accepted.request_id,
+                    "cancelled",
+                    "Local key override",
+                );
+                platform.mark("request ignored local-key");
+            }
             Some(Err(problem)) => {
                 platform.mark(&alloc::format!("request rejected {}", problem.code()));
                 let highlight = picker.resolved.highlight.clone();
@@ -269,6 +296,11 @@ impl Picker {
             picker.timings.decided_us
         ));
         picker
+    }
+
+    /// An explicit request to wait for a choice overrides dashboard timers.
+    pub fn return_requested(&self) -> bool {
+        self.resolved.reason == "core-return-to-picker"
     }
 
     /// The menu state to show first. A countdown runs only when its target is
@@ -335,11 +367,12 @@ impl Picker {
             }
             self.verify(platform, index)?;
         }
-        let preset = self
+        let requested = self
             .request
             .take()
-            .filter(|request| request.target_id == id)
-            .and_then(|request| request.preset);
+            .filter(|request| request.target_id == id);
+        let request_id = requested.as_ref().map(|request| request.request_id.clone());
+        let preset = requested.and_then(|request| request.preset);
         if self
             .policy
             .one_shot
@@ -430,11 +463,21 @@ impl Picker {
             load_options,
             handoff,
             attempt_id,
+            request_id,
         })
     }
 
     /// `LoadImage` succeeded. Record what firmware verified.
     pub fn loaded(&mut self, platform: &mut dyn Platform, plan: &LaunchPlan) {
+        if let Some(request_id) = &plan.request_id {
+            log_switcher(
+                platform,
+                plan.target_id.as_str(),
+                request_id,
+                "firmware_handoff",
+                &plan.path,
+            );
+        }
         let secure = platform.capabilities().secure_boot_state == SecureBootState::Enabled;
         let verdict = if secure {
             "firmware-verified"
@@ -474,6 +517,13 @@ impl Picker {
             if !persist(platform, platform.boot_volume(), ATTEMPT_PATH, bytes) {
                 platform.mark("persist attempt failed");
             }
+        }
+        if let Some(request_id) = &plan.request_id {
+            let (phase, status) = match result {
+                LaunchResult::LoadFailed { status, .. } => ("load_failed", status),
+                LaunchResult::Returned { status, .. } => ("returned", status),
+            };
+            log_switcher(platform, plan.target_id.as_str(), request_id, phase, status);
         }
         match result {
             LaunchResult::LoadFailed { failure, status } => {
@@ -584,7 +634,7 @@ impl Picker {
         );
         let failed = || {
             String::from(
-                "SBM Core was not started because the handoff file could not be saved to the boot medium.",
+                "Recovery Linux was not started because the handoff file could not be saved to the boot medium.",
             )
         };
         let (bytes, digest) = encode_handoff_with_digest(&payload).map_err(|_| failed())?;
@@ -610,10 +660,25 @@ pub fn discover_all(platform: &dyn Platform) -> Vec<MenuEntry> {
     let arch = platform.arch();
     let options = platform.load_options();
     let boot = platform.boot_volume();
+    let previous_usb_esp = boot.and_then(|index| {
+        platform
+            .volume(index)
+            .read_prefix(r"\EFI\sbm\state\full-ota\fallback-esp.txt", 36)
+            .ok()
+    });
     let mut entries = Vec::new();
     for index in 0..platform.volume_count() {
         let vol = platform.volume(index);
-        let skip = platform.skip_paths(index);
+        let mut skip = platform.skip_paths(index);
+        if let Some(previous) = previous_usb_esp
+            .as_deref()
+            .and_then(|id| core::str::from_utf8(id).ok())
+            && previous.eq_ignore_ascii_case(vol.partition_guid())
+            && boot != Some(index)
+            && arch == CpuArch::X86_64
+        {
+            skip.push(String::from(r"\EFI\BOOT\BOOTX64.EFI"));
+        }
         let mut found = discover_volume(vol, arch, &skip);
         add_load_options(vol, &options, arch, &skip, &mut found);
         if boot == Some(index)
@@ -725,7 +790,45 @@ fn take_request(
     let Ok(request) = decode_boot_request(&bytes) else {
         return Some(Err(RequestProblem::Malformed));
     };
-    Some(check_boot_request(&request, attempt, targets))
+    let checked = check_boot_request(&request, attempt, targets);
+    if let Err(problem) = &checked
+        && let sbm_protocol::BootCommand::BootTarget { target_id, .. } = &request.command
+    {
+        log_switcher(
+            platform,
+            target_id.as_str(),
+            &request.request_id,
+            "rejected",
+            problem.code(),
+        );
+    }
+    Some(checked)
+}
+
+fn log_switcher(platform: &dyn Platform, target: &str, request: &str, stage: &str, detail: &str) {
+    const PATH: &str = "\\EFI\\sbm\\state\\boot-switcher-result.json";
+    let Some(index) = platform.boot_volume() else {
+        return;
+    };
+    let vol = platform.volume(index);
+    let mut rows: Vec<serde_json::Value> = vol
+        .read(PATH)
+        .ok()
+        .filter(|data| data.len() <= 32 * 1024)
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default();
+    rows.push(serde_json::json!({
+        "target_id": target, "request_id": request, "stage": stage,
+        "detail": detail, "component": "uefi", "timestamp_unix": platform.now_unix()
+    }));
+    if rows.len() > 32 {
+        rows.remove(0);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&rows)
+        && atomic_write(vol, PATH, &bytes).is_err()
+    {
+        platform.mark("boot switcher event could not be saved");
+    }
 }
 
 /// No signed remote channel exists in 0.0.1, so this only records why the

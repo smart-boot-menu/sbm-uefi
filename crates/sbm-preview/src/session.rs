@@ -191,6 +191,7 @@ impl Session {
             high_contrast: self.high_contrast,
             detail: self.detail,
             show_hints: self.show_hints,
+            cloud_checking: false,
             overflow_drive: if self.detail == StorageDetail::Compact {
                 self.overflow_drive
             } else {

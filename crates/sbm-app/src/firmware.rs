@@ -1,18 +1,32 @@
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sbm_menu::flow::HandoffVar;
 use sbm_types::{CpuArch, FirmwarePlatform, PlatformCapabilities, SecureBootState};
 use uefi::boot::{OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
 use uefi::proto::ProtocolPointer;
 use uefi::proto::console::serial::Serial;
+use uefi::proto::pci::root_bridge::PciRootBridgeIo;
 use uefi::proto::rng::Rng;
 use uefi::runtime::{ResetType, VariableAttributes, VariableVendor};
 use uefi::{CStr16, CString16, Handle, Status, boot, cstr16, guid, runtime, system};
 
 static SERIAL_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "x86_64")]
+static DEBUGCON_STATE: AtomicU8 = AtomicU8::new(DEBUGCON_UNPROBED);
+#[cfg(target_arch = "x86_64")]
+const DEBUGCON_UNPROBED: u8 = 0;
+#[cfg(target_arch = "x86_64")]
+const DEBUGCON_ABSENT: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const DEBUGCON_PRESENT: u8 = 2;
+
+#[derive(Clone, Copy)]
 pub struct Clock {
     origin: u64,
     ticks_per_us: u64,
@@ -50,6 +64,156 @@ impl Clock {
     }
 }
 
+/// Return the hardware CPU brand string when exposed by CPUID (x86-64).
+pub fn cpu_brand_string() -> Option<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext < 0x8000_0004 {
+            return None;
+        }
+        let mut raw = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+            .into_iter()
+            .enumerate()
+        {
+            let res = core::arch::x86_64::__cpuid(leaf);
+            let base = i * 16;
+            raw[base..base + 4].copy_from_slice(&res.eax.to_le_bytes());
+            raw[base + 4..base + 8].copy_from_slice(&res.ebx.to_le_bytes());
+            raw[base + 8..base + 12].copy_from_slice(&res.ecx.to_le_bytes());
+            raw[base + 12..base + 16].copy_from_slice(&res.edx.to_le_bytes());
+        }
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let text = core::str::from_utf8(&raw[..end]).ok()?.trim();
+        let mut collapsed = String::with_capacity(text.len());
+        let mut prev_space = false;
+        for ch in text.chars() {
+            if ch.is_ascii_whitespace() {
+                if !prev_space {
+                    collapsed.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                collapsed.push(ch);
+                prev_space = false;
+            }
+        }
+        (!collapsed.is_empty()).then_some(collapsed)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+/// Enumerate real PCI display controllers (class 0x03) via UEFI PCI Root Bridge I/O.
+/// Discrete GPUs are ordered ahead of integrated graphics so the primary badge matches
+/// the dedicated GPU on hybrid laptops (e.g. Intel UHD + NVIDIA GeForce GTX 1650).
+pub fn pci_gpu_labels() -> Vec<String> {
+    let Ok(handles) = boot::find_handles::<PciRootBridgeIo>() else {
+        return Vec::new();
+    };
+    let mut discrete: Vec<String> = Vec::new();
+    let mut integrated: Vec<String> = Vec::new();
+    let mut virtual_gpu: Vec<String> = Vec::new();
+
+    for handle in handles {
+        let Ok(mut root) = open_shared::<PciRootBridgeIo>(handle) else {
+            continue;
+        };
+        let Ok(tree) = root.enumerate() else {
+            continue;
+        };
+        for &addr in tree.iter() {
+            let Ok(reg2) = root.pci().read_one::<u32>(addr.with_register(8)) else {
+                continue;
+            };
+            let class = ((reg2 >> 24) & 0xff) as u8;
+            if class != 0x03 {
+                continue;
+            }
+            let Ok(reg0) = root.pci().read_one::<u32>(addr.with_register(0)) else {
+                continue;
+            };
+            let vendor = (reg0 & 0xffff) as u16;
+            let device = ((reg0 >> 16) & 0xffff) as u16;
+            if vendor == 0xffff || vendor == 0x0000 {
+                continue;
+            }
+            let (is_discrete, is_virtual, label) = classify_pci_gpu(vendor, device);
+            let bucket = if is_virtual {
+                &mut virtual_gpu
+            } else if is_discrete {
+                &mut discrete
+            } else {
+                &mut integrated
+            };
+            if !bucket.iter().any(|existing| existing == label) {
+                bucket.push(String::from(label));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend(discrete);
+    out.extend(integrated);
+    if out.is_empty() {
+        out.extend(virtual_gpu);
+    }
+    out
+}
+
+fn classify_pci_gpu(vendor: u16, device: u16) -> (bool, bool, &'static str) {
+    match vendor {
+        0x10de => {
+            let name = match device {
+                0x1f82 | 0x1f91 | 0x1f95 | 0x1f99 | 0x1f9d | 0x1f9f | 0x1fb8 | 0x1fb9 => {
+                    "NVIDIA GeForce GTX 1650"
+                }
+                0x2182 | 0x2184 | 0x2191 | 0x21c4 | 0x21d1 => "NVIDIA GeForce GTX 1660",
+                0x1c02..=0x1dff => "NVIDIA GeForce GTX 10 Series",
+                0x1e00..=0x1f7f => "NVIDIA GeForce RTX 20 Series",
+                0x2200..=0x25ff => "NVIDIA GeForce RTX 30 Series",
+                0x2600..=0x28ff => "NVIDIA GeForce RTX 40 Series",
+                0x2b00..=0x2dff => "NVIDIA GeForce RTX 50 Series",
+                _ => "NVIDIA GeForce GPU",
+            };
+            (true, false, name)
+        }
+        0x1002 => {
+            let name = match device {
+                0x1500..=0x16ff => "AMD Radeon Graphics",
+                _ => "AMD Radeon RX Graphics",
+            };
+            let is_discrete = !(0x1500..=0x16ff).contains(&device);
+            (is_discrete, false, name)
+        }
+        0x8086 => {
+            let name = match device {
+                0x5690..=0x56ff | 0xe200..=0xe2ff => "Intel Arc Graphics",
+                0x9a40..=0x9a7f | 0x46a0..=0x46af | 0xa7a0..=0xa7af => "Intel Iris Xe Graphics",
+                0x3e90..=0x3e9f | 0x9b00..=0x9bff | 0x4680..=0x469f | 0xa780..=0xa79f => {
+                    "Intel UHD Graphics"
+                }
+                _ => "Intel UHD Graphics",
+            };
+            let is_discrete = matches!(device, 0x5690..=0x56ff | 0xe200..=0xe2ff);
+            (is_discrete, false, name)
+        }
+        0x1234 | 0x1af4 | 0x1b36 => (false, true, "QEMU Virtual GPU"),
+        _ => (false, false, "PCI Display Controller"),
+    }
+}
+
+pub fn firmware_vendor_name() -> String {
+    c16_to_string(system::firmware_vendor())
+}
+
+pub fn firmware_revision_text() -> String {
+    alloc::format!("rev {:#x}", system::firmware_revision())
+}
+
 pub fn cpu_arch() -> CpuArch {
     #[cfg(target_arch = "x86_64")]
     {
@@ -61,8 +225,22 @@ pub fn cpu_arch() -> CpuArch {
     }
 }
 
+/// Suppress `ConOut` fallback logging once the GOP framebuffer owns the display,
+/// so diagnostic markers do not draw text over or scroll the graphical UI on
+/// systems without a UEFI serial port.
+pub fn set_graphics_active(active: bool) {
+    GRAPHICS_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Hide the UEFI text console cursor so firmware does not blink a cursor bar
+/// over the GOP framebuffer.
+pub fn disable_text_cursor() {
+    let _ = system::with_stdout(|output| output.enable_cursor(false));
+}
+
 pub fn mark(text: &str) {
     emit(&alloc::format!("SBM_MARK {text}\n"));
+    crate::progress::on_mark(text);
 }
 
 pub fn lab_marker(name: &str, fields: &str) {
@@ -76,7 +254,7 @@ pub fn lab_marker(name: &str, fields: &str) {
 
 fn emit(line: &str) {
     let bytes = line.as_bytes();
-    if !write_serial(bytes) {
+    if !write_serial(bytes) && !GRAPHICS_ACTIVE.load(Ordering::Relaxed) {
         let _ = stdout_line(line);
     }
     debugcon(bytes);
@@ -405,16 +583,86 @@ fn stdout_line(text: &str) -> bool {
     system::with_stdout(|output| output.output_string(&coded).is_ok())
 }
 
+#[cfg(target_arch = "x86_64")]
+fn debugcon_available() -> bool {
+    match DEBUGCON_STATE.load(Ordering::Relaxed) {
+        DEBUGCON_PRESENT => return true,
+        DEBUGCON_ABSENT => return false,
+        _ => {}
+    }
+    // Never touch I/O port 0x402 on bare-metal x86-64 hardware, where
+    // 0x400..0x47F commonly belongs to chipset ACPI PM / EC registers.
+    // Only probe QEMU's `isa-debugcon` (read signature 0xE9) when running
+    // under a hypervisor (CPUID.1:ECX[31]) or QEMU TCG CPU emulation.
+    let present = is_virtual_x86() && probe_debugcon_port();
+    DEBUGCON_STATE.store(
+        if present {
+            DEBUGCON_PRESENT
+        } else {
+            DEBUGCON_ABSENT
+        },
+        Ordering::Relaxed,
+    );
+    present
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_virtual_x86() -> bool {
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    if leaf1.ecx & (1 << 31) != 0 {
+        return true;
+    }
+    let max_ext = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+    if max_ext < 0x8000_0004 {
+        return false;
+    }
+    let mut brand = [0u8; 48];
+    for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+        .into_iter()
+        .enumerate()
+    {
+        let res = core::arch::x86_64::__cpuid(leaf);
+        let base = i * 16;
+        brand[base..base + 4].copy_from_slice(&res.eax.to_le_bytes());
+        brand[base + 4..base + 8].copy_from_slice(&res.ebx.to_le_bytes());
+        brand[base + 8..base + 12].copy_from_slice(&res.ecx.to_le_bytes());
+        brand[base + 12..base + 16].copy_from_slice(&res.edx.to_le_bytes());
+    }
+    brand.windows(4).any(|w| w == b"QEMU")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn probe_debugcon_port() -> bool {
+    let value: u8;
+    // SAFETY: Only called after `is_virtual_x86()` confirms a virtualized or
+    // QEMU-emulated environment; QEMU/Bochs `isa-debugcon` responds with 0xE9
+    // on port 0x402.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") 0x402u16,
+            out("al") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    value == 0xE9
+}
+
 fn debugcon(bytes: &[u8]) {
     #[cfg(target_arch = "x86_64")]
-    for &byte in bytes {
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") 0x402u16,
-                in("al") byte,
-                options(nomem, nostack, preserves_flags)
-            );
+    {
+        if !debugcon_available() {
+            return;
+        }
+        for &byte in bytes {
+            unsafe {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") 0x402u16,
+                    in("al") byte,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
         }
     }
     #[cfg(not(target_arch = "x86_64"))]

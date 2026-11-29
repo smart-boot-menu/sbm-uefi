@@ -177,9 +177,9 @@ impl RequestProblem {
             RequestProblem::Malformed => {
                 String::from("The boot request is not in a format this menu accepts.")
             }
-            RequestProblem::Stale => {
-                String::from("The boot request does not belong to the current SBM Core session.")
-            }
+            RequestProblem::Stale => String::from(
+                "The boot request does not belong to the current Recovery Linux session.",
+            ),
             RequestProblem::Unsupported => {
                 String::from("The boot request asks for something this menu does not do.")
             }
@@ -202,6 +202,7 @@ impl RequestProblem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptedRequest {
+    pub request_id: String,
     pub target_id: BootTargetId,
     pub preset: Option<String>,
 }
@@ -264,11 +265,19 @@ pub fn check_boot_request(
         Some(name) if allowlisted_preset(name).is_some() => Some(name.to_string()),
         Some(_) => return Err(RequestProblem::Unsupported),
     };
+    if target_id.as_str() == "sbm:picker" && preset.is_none() {
+        return Ok(AcceptedRequest {
+            request_id: request.request_id.clone(),
+            target_id: target_id.clone(),
+            preset,
+        });
+    }
     let index = unique_selectable(targets, target_id)?;
     if targets[index].target.kind == BootTargetKind::SbmCore {
         return Err(RequestProblem::Unsupported);
     }
     Ok(AcceptedRequest {
+        request_id: request.request_id.clone(),
         target_id: target_id.clone(),
         preset,
     })
@@ -890,9 +899,16 @@ mod tests {
         assert_eq!(
             check_boot_request(&request("os"), Some(&confirmed), &targets),
             Ok(AcceptedRequest {
+                request_id: request("os").request_id,
                 target_id: BootTargetId("os".into()),
                 preset: None
             })
+        );
+        let open_picker = request("sbm:picker");
+        assert!(check_boot_request(&open_picker, Some(&confirmed), &[]).is_ok());
+        assert_eq!(
+            check_boot_request(&open_picker, None, &[]),
+            Err(RequestProblem::Stale)
         );
         let mut started = confirmed.clone();
         started.status = BootAttemptStatus::Started;

@@ -23,8 +23,9 @@ pub use layout::{Hit, Layout, Rect, font_px, hit_test, layout_menu};
 #[cfg(feature = "experimental-layouts")]
 pub use logo::{LogoImage, draw_logo_image};
 pub use paint::{
-    CardView, paint_diagnostics, paint_diagnostics_with, paint_error, paint_error_with, paint_menu,
-    paint_menu_with, paint_splash, paint_splash_with,
+    CardView, LoadingPhase, paint_diagnostics, paint_diagnostics_with, paint_error,
+    paint_error_with, paint_loading_with, paint_menu, paint_menu_with, paint_splash,
+    paint_splash_with,
 };
 pub use state::{Focus, Input, MenuState, Outcome, Screen, step};
 pub use theme::Theme;

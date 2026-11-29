@@ -42,10 +42,10 @@ fn every_scenario_parses_and_shows_a_menu() {
 #[test]
 fn scenarios_discover_the_expected_targets() {
     let expect: &[(&str, &[&str])] = &[
-        ("empty-uefi", &["SBM Core Slot A"]),
-        ("windows-only", &["Windows", "SBM Core Slot A"]),
-        ("linux-only", &["Fedora Linux 45", "SBM Core Slot A"]),
-        ("dual-boot", &["Windows", "Ubuntu", "SBM Core Slot A"]),
+        ("empty-uefi", &["Recovery Linux"]),
+        ("windows-only", &["Windows", "Recovery Linux"]),
+        ("linux-only", &["Fedora Linux 45", "Recovery Linux"]),
+        ("dual-boot", &["Windows", "Ubuntu", "Recovery Linux"]),
         (
             "multi-disk",
             &[
@@ -54,17 +54,17 @@ fn scenarios_discover_the_expected_targets() {
                 "systemd-boot",
                 "Debian",
                 "External drive",
-                "SBM Core Slot A",
+                "Recovery Linux",
             ],
         ),
-        ("low-disk-space", &["Windows", "SBM Core Slot A"]),
-        ("bitlocker", &["Windows", "SBM Core Slot A"]),
-        ("corrupt-boot", &["Windows", "Ubuntu", "SBM Core Slot A"]),
+        ("low-disk-space", &["Windows", "Recovery Linux"]),
+        ("bitlocker", &["Windows", "Recovery Linux"]),
+        ("corrupt-boot", &["Windows", "Ubuntu", "Recovery Linux"]),
         (
             "secure-boot-reject",
-            &["Windows", "Arch Linux", "systemd-boot", "SBM Core Slot A"],
+            &["Windows", "Arch Linux", "systemd-boot", "Recovery Linux"],
         ),
-        ("existing-sbm", &["Debian", "Fedora", "SBM Core Slot A"]),
+        ("existing-sbm", &["Debian", "Fedora", "Recovery Linux"]),
     ];
     for (name, want) in expect {
         assert_eq!(cards(&session(name)), *want, "{name}");
@@ -87,7 +87,7 @@ fn countdown_boots_the_policy_default() {
 fn failed_default_falls_back_to_recovery() {
     let session = session("existing-sbm");
     assert_eq!(session.last_reason, "fallback");
-    assert_eq!(cards(&session)[session.state.selected], "SBM Core Slot A");
+    assert_eq!(cards(&session)[session.state.selected], "Recovery Linux");
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn stale_success_and_request_cannot_use_a_later_attempt() {
         assert!(session.machine.write_boot(path, &bytes));
     }
     session.after_core(CoreExit::Reboot);
-    assert_interactive_error(&mut session, "current SBM Core session");
+    assert_interactive_error(&mut session, "current Recovery Linux session");
     let attempt =
         sbm_boot::decode_attempt(&session.machine.read_boot(ATTEMPT_PATH).unwrap()).unwrap();
     assert_eq!(attempt.status, sbm_protocol::BootAttemptStatus::Started);

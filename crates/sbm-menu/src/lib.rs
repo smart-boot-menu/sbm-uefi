@@ -368,7 +368,7 @@ mod tests {
         let mut entries = alloc::vec![
             entry(
                 "sbm-core:slot-a",
-                "SBM Core Slot A",
+                "Recovery Linux",
                 OsFamily::Recovery,
                 BootTargetKind::SbmCore
             ),

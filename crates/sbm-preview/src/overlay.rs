@@ -162,7 +162,7 @@ pub fn paint_sim_screen(
 pub const HELP: &[&str] = &[
     "Production keys",
     "  Arrows  move     Enter/Space  boot selected     Tab  actions",
-    "  T dark/light     C SBM Core (Manage Computer)   D diagnostics",
+    "  T dark/light     C Recovery Linux   D diagnostics",
     "  F firmware       R restart   S shut down        Esc cancel / back",
     "  Mouse (dashboards): 1st click selects & cancels autoboot, 2nd click boots",
     "  Esc or [X] buttons: abort policy autoboot countdown",

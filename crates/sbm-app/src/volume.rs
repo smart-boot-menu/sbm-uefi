@@ -33,12 +33,32 @@ pub struct UefiVolume {
     guid: String,
     removable: bool,
     label: String,
+    bus: String,
+    sector_size: u32,
+    start_lba: u64,
+    sector_count: u64,
     device_path: Vec<u8>,
 }
 
 impl UefiVolume {
     pub fn device_path(&self) -> &[u8] {
         &self.device_path
+    }
+
+    pub fn bus(&self) -> &str {
+        &self.bus
+    }
+
+    pub fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    pub fn start_lba(&self) -> u64 {
+        self.start_lba
+    }
+
+    pub fn sector_count(&self) -> u64 {
+        self.sector_count
     }
 
     /// Drop the cached root handle, e.g. after a started image returned and
@@ -51,11 +71,23 @@ impl UefiVolume {
         let fs = open_shared::<SimpleFileSystem>(handle).map_err(|_| ())?;
         let device_path = device_path_bytes(handle);
         let mut inspected = inspect_path(&device_path);
-        if let Ok(block) = open_shared::<BlockIO>(handle)
-            && block.media().is_removable_media()
-        {
-            inspected.removable = true;
+        let mut sector_size = 512u32;
+        let mut block_count = 0u64;
+        if let Ok(block) = open_shared::<BlockIO>(handle) {
+            let media = block.media();
+            if media.is_removable_media() {
+                inspected.removable = true;
+            }
+            if media.block_size() > 0 {
+                sector_size = media.block_size();
+            }
+            block_count = media.last_block().saturating_add(1);
         }
+        let sector_count = if inspected.sector_count > 0 {
+            inspected.sector_count
+        } else {
+            block_count
+        };
         let label = if inspected.removable { "USB" } else { "ESP" };
         Ok(Self {
             fs: RefCell::new(fs),
@@ -63,6 +95,10 @@ impl UefiVolume {
             guid: inspected.guid,
             removable: inspected.removable,
             label: String::from(label),
+            bus: inspected.bus,
+            sector_size,
+            start_lba: inspected.start_lba,
+            sector_count,
             device_path,
         })
     }
@@ -174,6 +210,7 @@ impl Volume for UefiVolume {
                 sink(&buf[..read]);
                 done.bytes_read += read as u64;
                 done.reads += 1;
+                crate::progress::on_stream_chunk(done.bytes_read, done.file_size);
             }
             Ok(done)
         })
@@ -495,37 +532,69 @@ fn cstr(path: &str) -> Result<CString16, VolError> {
 struct Inspected {
     guid: String,
     removable: bool,
+    bus: String,
+    start_lba: u64,
+    sector_count: u64,
 }
 
 fn inspect_path(bytes: &[u8]) -> Inspected {
     let mut guid = String::from("noguid");
     let mut removable = false;
+    let mut bus = String::from("UEFI");
+    let mut start_lba = 2048u64;
+    let mut sector_count = 0u64;
     let Ok(path) = <&DevicePath>::try_from(bytes) else {
-        return Inspected { guid, removable };
+        return Inspected {
+            guid,
+            removable,
+            bus,
+            start_lba,
+            sector_count,
+        };
     };
     for node in path.node_iter() {
-        if node.device_type() == DeviceType::MESSAGING
-            && matches!(
-                node.sub_type(),
+        if node.device_type() == DeviceType::MESSAGING {
+            match node.sub_type() {
                 DeviceSubType::MESSAGING_USB
-                    | DeviceSubType::MESSAGING_USB_CLASS
-                    | DeviceSubType::MESSAGING_USB_WWID
-            )
-        {
-            removable = true;
+                | DeviceSubType::MESSAGING_USB_CLASS
+                | DeviceSubType::MESSAGING_USB_WWID => {
+                    removable = true;
+                    bus = String::from("USB");
+                }
+                DeviceSubType::MESSAGING_NVME_NAMESPACE => {
+                    bus = String::from("NVMe");
+                }
+                DeviceSubType::MESSAGING_SATA => {
+                    bus = String::from("SATA");
+                }
+                DeviceSubType::MESSAGING_SCSI | DeviceSubType::MESSAGING_ATAPI if bus == "UEFI" => {
+                    bus = String::from("SCSI");
+                }
+                _ => {}
+            }
         }
         if node.device_type() == DeviceType::MEDIA && node.sub_type() == DeviceSubType::MEDIA_CD_ROM
         {
             removable = true;
+            bus = String::from("Optical");
         }
-        if let Ok(drive) = <&media::HardDrive>::try_from(node)
-            && drive.partition_format() == media::PartitionFormat::GPT
-            && let PartitionSignature::Guid(value) = drive.partition_signature()
-        {
-            guid = alloc::format!("{value}");
+        if let Ok(drive) = <&media::HardDrive>::try_from(node) {
+            start_lba = drive.partition_start();
+            sector_count = drive.partition_size();
+            if drive.partition_format() == media::PartitionFormat::GPT
+                && let PartitionSignature::Guid(value) = drive.partition_signature()
+            {
+                guid = alloc::format!("{value}");
+            }
         }
     }
-    Inspected { guid, removable }
+    Inspected {
+        guid,
+        removable,
+        bus,
+        start_lba,
+        sector_count,
+    }
 }
 
 fn device_path_bytes(handle: Handle) -> Vec<u8> {

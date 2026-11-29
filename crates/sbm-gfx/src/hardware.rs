@@ -93,6 +93,9 @@ pub struct ExperimentalOptions {
     /// Controlled by the `?` button: reveals optional helper text, keyboard
     /// shortcut hints, and verbose explanatory captions when `true`.
     pub show_hints: bool,
+    /// When `true`, the active countdown represents the default cloud check
+    /// window (falling back to the highlighted target on timeout).
+    pub cloud_checking: bool,
 }
 
 /// Selectable menu layout for interactive design comparison.
@@ -969,14 +972,41 @@ pub fn paint_experimental_with(
     opts: ExperimentalOptions,
     renderer: &mut TextRenderer<'_>,
 ) -> LayoutHitMap {
-    let (w, h) = (fb.width, fb.height);
-    renderer.set_display_height(h);
-    let map = render_mode(fb, w, h, mode, spec, state, opts, renderer, true);
+    let map = paint_experimental_base(fb, mode, spec, state, opts, renderer);
     if let Some((x, y)) = state.cursor {
-        let pal = Palette::resolve(state.dark, opts.high_contrast);
-        draw_cursor(fb, x, y, pal.focus);
+        draw_hardware_cursor(fb, x, y, state.dark, opts.high_contrast);
     }
     map
+}
+
+/// Render an experimental layout into `fb` WITHOUT compositing the pointer
+/// cursor, allowing the UEFI frontend to composite and dirty-blit the cursor
+/// overlay at 60+ FPS without full-screen software re-renders.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_experimental_base(
+    fb: &mut Framebuffer,
+    mode: LayoutMode,
+    spec: &SystemSpec,
+    state: &MenuState,
+    opts: ExperimentalOptions,
+    renderer: &mut TextRenderer<'_>,
+) -> LayoutHitMap {
+    let (w, h) = (fb.width, fb.height);
+    renderer.set_display_height(h);
+    render_mode(fb, w, h, mode, spec, state, opts, renderer, true)
+}
+
+/// Composite the pointer cursor onto `fb` within a bounded `(x-2..x+14, y-2..y+18)`
+/// patch so callers can restore/dirty-blit only the cursor bounds.
+pub fn draw_hardware_cursor(
+    fb: &mut Framebuffer,
+    x: u32,
+    y: u32,
+    dark: bool,
+    high_contrast: bool,
+) {
+    let pal = Palette::resolve(dark, high_contrast);
+    draw_cursor(fb, x, y, pal.focus);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3051,7 +3081,11 @@ fn draw_storage_section_bar(
     // Place active policy autoboot countdown + `[X]` abort right to the left of the toggle.
     let (abort_rect, countdown_x) = if let Some(ms) = state.countdown_ms {
         let sz = bar.h.saturating_sub(2).clamp(18, 26);
-        let status = format!("BOOT IN {}s", ms.div_ceil(1000));
+        let status = if opts.cloud_checking {
+            format!("CLOUD CHECK {}s", ms.div_ceil(1000))
+        } else {
+            format!("BOOT IN {}s", ms.div_ceil(1000))
+        };
         let status_w = renderer.measure(&status, TextRole::Caption).width + 12;
         let ax = toggle_x.saturating_sub(sz + 8);
         let sx = ax.saturating_sub(status_w + 5);
