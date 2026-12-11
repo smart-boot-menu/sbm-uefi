@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod chainload;
 mod firmware;
+mod g_0s;
 mod present;
 mod volume;
 
@@ -207,6 +208,8 @@ fn run() -> ! {
 
     let before_pages = conventional_pages();
     let disks = scan_disks(&host);
+    g_0s::check_warm_crash_log(&disks);
+    g_0s::try_launch_trial(&disks, arch);
     let skip = self_skip(&host, arch);
     let options = firmware::boot_entries()
         .iter()
